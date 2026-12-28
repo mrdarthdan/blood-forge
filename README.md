@@ -1,9 +1,16 @@
 # Blood Forge
 
-Interactive, gamified course for learning the [Blood](https://blood-lang.org/) programming language, powered by a **Blood-in-Blood mini-interpreter, static linter, quest grader, and MCP/Plugin security auditor** compiled from Blood `0.0.21` to zero-capability WebAssembly (`caps: []`).
+![Language: Blood 0.0.21](https://img.shields.io/badge/language-Blood%200.0.21-b91c1c?style=flat-square)
+![Target: WebAssembly (zero imports)](https://img.shields.io/badge/target-wasm32%20(0%20imports)-d97706?style=flat-square)
+![Capabilities: none](https://img.shields.io/badge/caps-%5B%5D%20zero%20OS%20privileges-059669?style=flat-square)
+![License: MIT](https://img.shields.io/badge/license-MIT-3b82f6?style=flat-square)
+
+Interactive, gamified course for learning the [Blood](https://blood-lang.org/) programming language, powered by a **Blood-in-Blood mini-interpreter, static linter, quest grader, and MCP/Plugin security auditor** compiled from **Blood `0.0.21`** to zero-capability WebAssembly (`caps: []`).
 
 - **Live App:** https://darthdan.vpages.site/blood-forge/
 - **Build Notes:** https://darthdan.vpages.site/vpages-notes/
+
+> **Note on GitHub's language bar:** GitHub's Linguist does not yet recognize `.blood` files, so the ~97 KB of Blood engine source (`*.blood`) is omitted from GitHub's language chart while the thin browser UI in `dist/` is counted as JavaScript/CSS/HTML.
 
 ---
 

@@ -1,0 +1,4 @@
+# Auto-generated bundle of *.blood source files for the in-app Source Inspector.
+# Excluded from GitHub Linguist stats and collapsed in PR diffs.
+dist/sources.js linguist-generated=true
+dist/blood_forge.wasm binary
