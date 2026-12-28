@@ -1,0 +1,197 @@
+namespace blood_forge
+
+@derive(std.Json)
+pub struct ProfileRequest {
+    xp: u64 = 0
+    streak: u64 = 0
+    completed_ids: Vec<str>
+    boss_count: u64 = 0
+    audit_count: u64 = 0
+    mcp_count: u64 = 0
+}
+
+@derive(std.Json)
+pub struct Badge {
+    id: str
+    name: str
+    icon: str
+    desc: str
+    unlocked: bool
+}
+
+@derive(std.Json)
+pub struct ProfileStatus {
+    level: u64
+    rank: str
+    next_rank: str
+    xp: u64
+    xp_in_level: u64
+    xp_for_next: u64
+    progress_pct: u64
+    streak: u64
+    completed_count: u64
+    total_quests: u64
+    badges: Vec<Badge>
+}
+
+@derive(std.Json, Copy)
+pub struct XpAward {
+    base_xp: u64
+    combo_bonus: u64
+    total_xp: u64
+}
+
+pub fn xp_threshold(level: u64) -> u64 {
+    if level <= 1 {
+        0u64
+    } else if level == 2 {
+        200u64
+    } else if level == 3 {
+        500u64
+    } else if level == 4 {
+        900u64
+    } else if level == 5 {
+        1400u64
+    } else if level == 6 {
+        2000u64
+    } else {
+        2000u64 + (level - 6) * 700u64
+    }
+}
+
+pub fn rank_name(level: u64) -> str {
+    if level <= 1 {
+        "Novice Scribe"
+    } else if level == 2 {
+        "Borrow Apprentice"
+    } else if level == 3 {
+        "Effect Weaver"
+    } else if level == 4 {
+        "Memory Warden"
+    } else if level == 5 {
+        "Systems Auditor"
+    } else {
+        "Blood Archmage"
+    }
+}
+
+pub fn level_for_xp(xp: u64) -> u64 {
+    loop (lvl: u64 = 1) {
+        if lvl >= 12 {
+            break lvl
+        }
+        if xp < xp_threshold(lvl + 1) {
+            break lvl
+        }
+        continue(lvl + 1)
+    }
+}
+
+@derive(Copy)
+pub struct AttemptFlags {
+    first_try: bool
+    used_hint: bool
+}
+
+pub fn compute_quest_xp(base_xp: u64, streak: u64, flags: AttemptFlags) -> XpAward {
+    let streak_capped = if streak > 5 { 5u64 } else { streak }
+    let first_bonus = if flags.first_try && !flags.used_hint { 25u64 } else { 0u64 }
+    let streak_bonus = streak_capped * 10u64
+    let combo = first_bonus + streak_bonus
+    XpAward {
+        base_xp: base_xp,
+        combo_bonus: combo,
+        total_xp: base_xp + combo,
+    }
+}
+
+fn has_id(ids: Vec<str>, target: str) -> bool {
+    let found = false
+    for id in ids {
+        if id == target {
+            found = true
+        }
+    }
+    found
+}
+
+pub fn compute_profile(req: ProfileRequest) -> ProfileStatus {
+    let lvl = level_for_xp(req.xp)
+    let cur_floor = xp_threshold(lvl)
+    let next_ceil = xp_threshold(lvl + 1)
+    let span = if next_ceil > cur_floor { next_ceil - cur_floor } else { 1u64 }
+    let in_lvl = if req.xp >= cur_floor { req.xp - cur_floor } else { 0u64 }
+    let pct_raw = (in_lvl * 100u64) / span
+    let pct = if pct_raw > 100u64 { 100u64 } else { pct_raw }
+
+    let c0_done = has_id(req.completed_ids, "c0-boss")
+    let c1_done = has_id(req.completed_ids, "c1-boss")
+    let c2_done = has_id(req.completed_ids, "c2-boss")
+    let c3_done = has_id(req.completed_ids, "c3-boss")
+    let c4_done = has_id(req.completed_ids, "c4-boss")
+
+    let badges: Vec<Badge> = Vec.new()
+    badges.push(Badge {
+        id: "first-blood",
+        name: "First Blood",
+        icon: "flame",
+        desc: "Complete your very first quest.",
+        unlocked: req.completed_ids.len() >= 1,
+    })
+    badges.push(Badge {
+        id: "day-zero",
+        name: "First Recipe",
+        icon: "sparkles",
+        desc: "Finish Chapter 0: Day Zero Programming Primer.",
+        unlocked: c0_done,
+    })
+    badges.push(Badge {
+        id: "five-laws",
+        name: "Five Laws",
+        icon: "scroll",
+        desc: "Defeat the Chapter 1 Boss.",
+        unlocked: c1_done,
+    })
+    badges.push(Badge {
+        id: "borrow-tamer",
+        name: "Borrow Tamer",
+        icon: "shield",
+        desc: "Defeat the Chapter 2 Boss (Ownership & defer).",
+        unlocked: c2_done,
+    })
+    badges.push(Badge {
+        id: "code-auditor",
+        name: "Code Auditor",
+        icon: "eye",
+        desc: "Defeat the Software Auditing Boss.",
+        unlocked: c3_done || req.audit_count >= 3,
+    })
+    badges.push(Badge {
+        id: "mcp-architect",
+        name: "MCP Architect",
+        icon: "plug",
+        desc: "Wire a valid MCP connector & plugin manifest.",
+        unlocked: c4_done || req.mcp_count >= 2,
+    })
+    badges.push(Badge {
+        id: "archmage",
+        name: "Blood Archmage",
+        icon: "crown",
+        desc: "Complete all 24 quests across all 5 chapters.",
+        unlocked: req.completed_ids.len() >= 24,
+    })
+
+    ProfileStatus {
+        level: lvl,
+        rank: rank_name(lvl),
+        next_rank: rank_name(lvl + 1),
+        xp: req.xp,
+        xp_in_level: in_lvl,
+        xp_for_next: span,
+        progress_pct: pct,
+        streak: req.streak,
+        completed_count: req.completed_ids.len(),
+        total_quests: 24u64,
+        badges: move badges,
+    }
+}

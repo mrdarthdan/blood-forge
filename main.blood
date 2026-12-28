@@ -1,0 +1,96 @@
+namespace blood_forge
+
+@derive(std.Json)
+pub struct EngineInfo {
+    engine: str
+    version: str
+    blood_toolchain: str
+    caps: str
+    chapters: u64
+    quests: u64
+}
+
+fn write_str_out(text: str, mut out: [u8]) -> u32 {
+    let n = if text.len() < out.len() { text.len() } else { out.len() }
+    for i in 0..n {
+        out[i] = text.byte(i)
+    }
+    n.to_u32()
+}
+
+@export("bf_version")
+pub fn bf_version(mut out: [u8]) -> u32 {
+    let info = EngineInfo {
+        engine: "blood_forge",
+        version: "0.3.0",
+        blood_toolchain: "0.0.21",
+        caps: "[] (zero OS privileges)",
+        chapters: 5u64,
+        quests: 24u64,
+    }
+    write_str_out(std.json.encode(info), mut out)
+}
+
+@export("bf_profile")
+pub fn bf_profile(inp: [u8], mut out: [u8]) -> u32 {
+    let resp = try {
+        let req = std.json.decode_bytes<ProfileRequest>(inp)?
+        std.json.encode(compute_profile(req))
+    } catch {
+        e => "{\"error\":\"${e.format()}\"}"
+    }
+    write_str_out(resp, mut out)
+}
+
+@export("bf_grade")
+pub fn bf_grade(inp: [u8], mut out: [u8]) -> u32 {
+    let resp = try {
+        let req = std.json.decode_bytes<GradeRequest>(inp)?
+        std.json.encode(grade_quest(req))
+    } catch {
+        e => "{\"error\":\"${e.format()}\"}"
+    }
+    write_str_out(resp, mut out)
+}
+
+@export("bf_lint")
+pub fn bf_lint(inp: [u8], mut out: [u8]) -> u32 {
+    let resp = try {
+        let req = std.json.decode_bytes<LintRequest>(inp)?
+        let diags = if req.mode == "mcp" {
+            audit_mcp_json(req.code)
+        } else if req.mode == "plugin" {
+            audit_plugin_json(req.code)
+        } else {
+            lint_blood_code(req.code)
+        }
+        let ok = !has_errors(diags)
+        let summary = if ok && diags.len() == 0 {
+            "Clean! Zero issues found."
+        } else if ok {
+            "Passed with warnings — review suggestions below."
+        } else {
+            "Issues detected — inspect diagnostics below."
+        }
+        std.json.encode(LintResponse {
+            ok: ok,
+            mode: req.mode,
+            summary: summary,
+            diagnostics: move diags,
+        })
+    } catch {
+        e => "{\"ok\":false,\"mode\":\"error\",\"summary\":\"${e.format()}\",\"diagnostics\":[]}"
+    }
+    write_str_out(resp, mut out)
+}
+
+@export("bf_run")
+pub fn bf_run(inp: [u8], mut out: [u8]) -> u32 {
+    let resp = try {
+        let req = std.json.decode_bytes<RunRequest>(inp)?
+        std.json.encode(eval_blood_code(req))
+    } catch {
+        e => "{\"ok\":false,\"result_value\":\"\",\"result_type\":\"\",\"ran_label\":\"\",\"stdout\":[],\"boxes\":[],\"trace\":[],\"tests\":[],\"error\":\"${e.format()}\"}"
+    }
+    write_str_out(resp, mut out)
+}

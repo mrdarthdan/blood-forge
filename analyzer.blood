@@ -1,0 +1,1186 @@
+namespace blood_forge
+
+@derive(std.Json)
+pub struct Diagnostic {
+    code: str
+    severity: str
+    line: u64
+    message: str
+    fix: str
+}
+
+@derive(std.Json)
+pub struct CheckItem {
+    label: str
+    ok: bool
+    detail: str
+}
+
+@derive(std.Json)
+pub struct GradeRequest {
+    quest_id: str
+    code: str = ""
+    selected_lines: Vec<u64>
+    choice: str = ""
+    streak: u64 = 0
+    first_try: bool = true
+    used_hint: bool = false
+}
+
+@derive(std.Json)
+pub struct GradeResult {
+    passed: bool
+    score: u64
+    max_score: u64
+    xp_awarded: u64
+    combo_bonus: u64
+    summary: str
+    checks: Vec<CheckItem>
+    diagnostics: Vec<Diagnostic>
+}
+
+@derive(std.Json)
+pub struct LintRequest {
+    code: str
+    mode: str = "blood"
+}
+
+@derive(std.Json)
+pub struct LintResponse {
+    ok: bool
+    mode: str
+    summary: str
+    diagnostics: Vec<Diagnostic>
+}
+
+fn strip_line_comment(line: str) -> str {
+    try {
+        let idx = line.find("//")?
+        line[0..idx].clone()
+    } catch {
+        std.NotFound { .. } => line.clone()
+    }
+}
+
+fn contains_secret_pattern(text: str) -> Option<str> {
+    if text.contains("sk-") {
+        .Some("Possible API secret (`sk-...`) detected in config.")
+    } else if text.contains("ghp_") {
+        .Some("Possible GitHub token (`ghp_...`) detected in config.")
+    } else if text.contains("AIza") {
+        .Some("Possible Google API key (`AIza...`) detected in config.")
+    } else if text.contains("xoxb-") {
+        .Some("Possible Slack bot token (`xoxb-...`) detected in config.")
+    } else if text.contains("Bearer ") && !text.contains("<") && !text.contains("$${") {
+        .Some("Hardcoded Bearer token detected. Keep secrets out of chat and shared files.")
+    } else {
+        .None
+    }
+}
+
+pub fn lint_blood_code(code: str) -> Vec<Diagnostic> {
+    let diags: Vec<Diagnostic> = Vec.new()
+    let lines = code.lines()
+    for i in 0..lines.len() {
+        let line_no = i + 1
+        let raw = lines[i]
+        let trimmed = raw.trim()
+        if trimmed.is_empty() || trimmed.starts_with("//") {
+            continue
+        }
+        let active = strip_line_comment(raw)
+
+        if active.contains("/*") || active.contains("*/") {
+            diags.push(Diagnostic {
+                code: "syntax_error",
+                severity: "error",
+                line: line_no,
+                message: "Block comments `/* ... */` are not valid in Blood.",
+                fix: "Use `//` for comments or `///` for doc comments.",
+            })
+        }
+        if active.contains("let mut ") {
+            diags.push(Diagnostic {
+                code: "syntax_error",
+                severity: "error",
+                line: line_no,
+                message: "`let mut` is invalid in Blood — `let` bindings are mutable by default.",
+                fix: "Write `let x = ...` instead of `let mut x = ...`.",
+            })
+        }
+        if active.contains("::") {
+            diags.push(Diagnostic {
+                code: "syntax_error",
+                severity: "error",
+                line: line_no,
+                message: "Blood uses `.` for module and enum paths, never `::`.",
+                fix: "Replace `::` with `.` (for example `std.sys.Fs` or `Option.Some(v)`).",
+            })
+        }
+        if active.contains(".len") && !active.contains(".len()") {
+            diags.push(Diagnostic {
+                code: "len_method",
+                severity: "error",
+                line: line_no,
+                message: "Law 2: length is a method call `.len()`, not a field `.len`.",
+                fix: "Change `.len` to `.len()`.",
+            })
+        }
+        if active.contains("unsafe {") || active.contains("unsafe{") {
+            diags.push(Diagnostic {
+                code: "no_unsafe_block",
+                severity: "error",
+                line: line_no,
+                message: "Blood has no `unsafe { ... }` block syntax.",
+                fix: "Use safe ownership/views, or declare audited `ffi` symbols in `package.blood`.",
+            })
+        }
+        if (active.contains(" Some(") || active.contains("(Some(") || active.contains("= Some(")) && !active.contains(".Some(") {
+            diags.push(Diagnostic {
+                code: "unbound_name",
+                severity: "error",
+                line: line_no,
+                message: "Bare `Some(...)` is not in scope in Blood.",
+                fix: "Write `.Some(x)` when the type is known, or `Option.Some(x)`.",
+            })
+        }
+        if active.contains("catch { _ => () }") || active.contains("catch { .. => () }") || active.contains("catch { _ => \"\" }") {
+            diags.push(Diagnostic {
+                code: "SilentCatch",
+                severity: "warning",
+                line: line_no,
+                message: "Catch-all silently swallows errors without handling or logging them.",
+                fix: "Handle each error type explicitly or propagate with `?`.",
+            })
+        }
+        if active.contains("append_cloned(") {
+            diags.push(Diagnostic {
+                code: "copy_trap",
+                severity: "warning",
+                line: line_no,
+                message: "`append_cloned` duplicates every element unnecessarily.",
+                fix: "Prefer `append_move(mut dst, move src)` or `append_copy` for `Copy` types.",
+            })
+        }
+        if active.contains("->") && active.contains("needs {") && active.contains("fails {") {
+            let needs_pos = active.find("needs {") ?? 0u64
+            let fails_pos = active.find("fails {") ?? 0u64
+            if fails_pos < needs_pos {
+                diags.push(Diagnostic {
+                    code: "signature_order",
+                    severity: "warning",
+                    line: line_no,
+                    message: "Idiomatic Blood signatures place `needs { ... }` before `fails { ... }`.",
+                    fix: "Write `fn f() -> T needs { S } fails { E }`.",
+                })
+            }
+        }
+    }
+    diags
+}
+
+fn is_kebab_case(name: str) -> bool {
+    if name.is_empty() {
+        return false
+    }
+    let first = name.byte(0)
+    let first_ok = (first >= 97u8 && first <= 122u8) || (first >= 48u8 && first <= 57u8)
+    if !first_ok {
+        return false
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let lower = b >= 97u8 && b <= 122u8
+        let digit = b >= 48u8 && b <= 57u8
+        let dash = b == 45u8
+        if !lower && !digit && !dash {
+            return false
+        }
+    }
+    true
+}
+
+fn json_obj_find(keys: [str], values: [std.json.Value], target: str) -> Option<u64> {
+    for i in 0..keys.len() {
+        if keys[i] == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn audit_mcp_json(code: str) -> Vec<Diagnostic> {
+    let diags: Vec<Diagnostic> = Vec.new()
+
+    if contains_secret_pattern(code) is .Some(msg) {
+        diags.push(Diagnostic {
+            code: "secret_leak",
+            severity: "error",
+            line: 1u64,
+            message: msg,
+            fix: "Use OAuth sign-in or store secrets in local env/config outside chat.",
+        })
+    }
+
+    let parsed = try {
+        std.json.decode<std.json.Value>(code)?
+    } catch {
+        e => {
+            diags.push(Diagnostic {
+                code: "json_syntax",
+                severity: "error",
+                line: 1u64,
+                message: "Invalid JSON: ${e.format()}",
+                fix: "Fix quotes, commas, or braces so the file is valid RFC 8259 JSON.",
+            })
+            return diags
+        }
+    }
+
+    match parsed {
+        std.json.Value.Object { keys, values } => {
+            let idx_opt = json_obj_find(keys.view_of(), values.view_of(), "mcpServers")
+            match idx_opt {
+                .None => {
+                    diags.push(Diagnostic {
+                        code: "missing_mcp_servers",
+                        severity: "error",
+                        line: 1u64,
+                        message: "Top-level `mcpServers` object is missing.",
+                        fix: "Wrap server entries inside `{ \"mcpServers\": { ... } }`.",
+                    })
+                }
+                .Some(idx) => {
+                    let srv_val = values[idx]
+                    match srv_val {
+                        std.json.Value.Object { keys: s_keys, values: s_vals } => {
+                            if s_keys.len() == 0 {
+                                diags.push(Diagnostic {
+                                    code: "empty_mcp_servers",
+                                    severity: "warning",
+                                    line: 2u64,
+                                    message: "`mcpServers` contains no server entries.",
+                                    fix: "Add a named server such as `\"vpages\": { \"url\": \"https://vpages.site/mcp\" }`.",
+                                })
+                            }
+                            for i in 0..s_keys.len() {
+                                let sname = s_keys[i]
+                                match s_vals[i] {
+                                    std.json.Value.Object { keys: ek, values: ev } => {
+                                        let url_i = json_obj_find(ek.view_of(), ev.view_of(), "url")
+                                        let surl_i = json_obj_find(ek.view_of(), ev.view_of(), "serverUrl")
+                                        let cmd_i = json_obj_find(ek.view_of(), ev.view_of(), "command")
+                                        let has_url = url_i is .Some(_) || surl_i is .Some(_)
+                                        let has_cmd = cmd_i is .Some(_)
+                                        if !has_url && !has_cmd {
+                                            diags.push(Diagnostic {
+                                                code: "missing_transport",
+                                                severity: "error",
+                                                line: 3u64,
+                                                message: "Server `$sname` needs either `url` (Streamable HTTP) or `command` (Stdio).",
+                                                fix: "Add `\"url\": \"https://.../mcp\"` or `\"command\": \"...\"`.",
+                                            })
+                                        }
+                                        if url_i is .Some(ui) {
+                                            match ev[ui] {
+                                                std.json.Value.Str { value: u } => {
+                                                    if u.ends_with("/sse") {
+                                                        diags.push(Diagnostic {
+                                                            code: "legacy_sse",
+                                                            severity: "warning",
+                                                            line: 3u64,
+                                                            message: "Server `$sname` points to `/sse` — Antigravity expects Streamable HTTP (usually `/mcp`).",
+                                                            fix: "Use the `/mcp` endpoint or bridge legacy SSE via `mcp-remote`.",
+                                                        })
+                                                    } else if !u.starts_with("https://") && !u.starts_with("http://localhost") && !u.starts_with("http://127.0.0.1") {
+                                                        diags.push(Diagnostic {
+                                                            code: "insecure_url",
+                                                            severity: "error",
+                                                            line: 3u64,
+                                                            message: "Remote MCP server `$sname` should use `https://`.",
+                                                            fix: "Change the URL scheme to `https://`.",
+                                                        })
+                                                    }
+                                                }
+                                                _ => {
+                                                    diags.push(Diagnostic {
+                                                        code: "bad_url_type",
+                                                        severity: "error",
+                                                        line: 3u64,
+                                                        message: "Server `$sname` field `url` must be a string.",
+                                                        fix: "Provide a string URL like `\"https://vpages.site/mcp\"`.",
+                                                    })
+                                                }
+                                            }
+                                        }
+                                        if cmd_i is .Some(ci) {
+                                            match ev[ci] {
+                                                std.json.Value.Str { value: c } => {
+                                                    if c.trim().is_empty() {
+                                                        diags.push(Diagnostic {
+                                                            code: "empty_command",
+                                                            severity: "error",
+                                                            line: 3u64,
+                                                            message: "Server `$sname` has an empty `command`.",
+                                                            fix: "Specify an executable such as `npx`, `node`, or `python3`.",
+                                                        })
+                                                    }
+                                                }
+                                                _ => {
+                                                    diags.push(Diagnostic {
+                                                        code: "bad_command_type",
+                                                        severity: "error",
+                                                        line: 3u64,
+                                                        message: "Server `$sname` field `command` must be a string.",
+                                                        fix: "Use a string executable name and put flags in `args`.",
+                                                    })
+                                                }
+                                            }
+                                        }
+                                    }
+                                    _ => {
+                                        diags.push(Diagnostic {
+                                            code: "bad_server_entry",
+                                            severity: "error",
+                                            line: 2u64,
+                                            message: "Server `$sname` must be a JSON object.",
+                                            fix: "Define `$sname` as `{ \"url\": \"...\" }` or `{ \"command\": \"...\" }`.",
+                                        })
+                                    }
+                                }
+                            }
+                        }
+                        _ => {
+                            diags.push(Diagnostic {
+                                code: "bad_mcp_servers",
+                                severity: "error",
+                                line: 2u64,
+                                message: "`mcpServers` must be a JSON object mapping names to server configs.",
+                                fix: "Use `{ \"mcpServers\": { \"vpages\": { \"url\": \"https://vpages.site/mcp\" } } }`.",
+                            })
+                        }
+                    }
+                }
+            }
+        }
+        _ => {
+            diags.push(Diagnostic {
+                code: "root_not_object",
+                severity: "error",
+                line: 1u64,
+                message: "Root of `mcp_config.json` must be a JSON object `{ ... }`.",
+                fix: "Wrap configuration inside `{ \"mcpServers\": { ... } }`.",
+            })
+        }
+    }
+    diags
+}
+
+fn is_known_plugin_field(key: str) -> bool {
+    key == "name"
+        || key == "displayName"
+        || key == "description"
+        || key == "logo"
+        || key == "suggestedPrompts"
+        || key == "version"
+        || key == "author"
+        || key == "homepage"
+        || key == "repository"
+        || key == "disabled"
+}
+
+pub fn audit_plugin_json(code: str) -> Vec<Diagnostic> {
+    let diags: Vec<Diagnostic> = Vec.new()
+    let parsed = try {
+        std.json.decode<std.json.Value>(code)?
+    } catch {
+        e => {
+            diags.push(Diagnostic {
+                code: "json_syntax",
+                severity: "error",
+                line: 1u64,
+                message: "Invalid JSON: ${e.format()}",
+                fix: "Fix JSON syntax errors in `plugin.json`.",
+            })
+            return diags
+        }
+    }
+
+    match parsed {
+        std.json.Value.Object { keys, values } => {
+            let has_name = false
+            let has_desc = false
+            for i in 0..keys.len() {
+                let k = keys[i]
+                if !is_known_plugin_field(k) {
+                    diags.push(Diagnostic {
+                        code: "unknown_plugin_field",
+                        severity: "error",
+                        line: i + 1,
+                        message: "Unknown top-level field `$k` is silently discarded by the Antigravity plugin loader.",
+                        fix: "Remove `$k` (put MCP servers in sibling `mcp_config.json`, not `plugin.json`).",
+                    })
+                }
+                if k == "name" {
+                    has_name = true
+                    match values[i] {
+                        std.json.Value.Str { value: v } => {
+                            if !is_kebab_case(v) {
+                                diags.push(Diagnostic {
+                                    code: "invalid_plugin_name",
+                                    severity: "error",
+                                    line: i + 1,
+                                    message: "Plugin `name` (`$v`) must be lowercase kebab-case (e.g. `vpages` or `my-tool`).",
+                                    fix: "Use only lowercase letters, digits, and hyphens.",
+                                })
+                            }
+                        }
+                        _ => {
+                            diags.push(Diagnostic {
+                                code: "invalid_plugin_name",
+                                severity: "error",
+                                line: i + 1,
+                                message: "`name` must be a string.",
+                                fix: "Set `\"name\": \"vpages\"`.",
+                            })
+                        }
+                    }
+                }
+                if k == "description" {
+                    has_desc = true
+                    match values[i] {
+                        std.json.Value.Str { value: v } => {
+                            if v.trim().len() < 10 {
+                                diags.push(Diagnostic {
+                                    code: "short_description",
+                                    severity: "warning",
+                                    line: i + 1,
+                                    message: "Plugin `description` is too brief to be useful in search and UI cards.",
+                                    fix: "Write a clear 1-2 sentence description of what the plugin does.",
+                                })
+                            }
+                        }
+                        _ => {
+                            diags.push(Diagnostic {
+                                code: "bad_description",
+                                severity: "error",
+                                line: i + 1,
+                                message: "`description` must be a string.",
+                                fix: "Set `\"description\": \"...\"`.",
+                            })
+                        }
+                    }
+                }
+            }
+            if !has_name {
+                diags.push(Diagnostic {
+                    code: "missing_name",
+                    severity: "error",
+                    line: 1u64,
+                    message: "Missing required `name` field in `plugin.json`.",
+                    fix: "Add `\"name\": \"vpages\"`.",
+                })
+            }
+            if !has_desc {
+                diags.push(Diagnostic {
+                    code: "missing_description",
+                    severity: "error",
+                    line: 1u64,
+                    message: "Missing required `description` field in `plugin.json`.",
+                    fix: "Add a 1-2 sentence `\"description\"`.",
+                })
+            }
+        }
+        _ => {
+            diags.push(Diagnostic {
+                code: "root_not_object",
+                severity: "error",
+                line: 1u64,
+                message: "`plugin.json` must be a JSON object.",
+                fix: "Wrap fields in `{ ... }`.",
+            })
+        }
+    }
+    diags
+}
+
+fn has_errors(diags: Vec<Diagnostic>) -> bool {
+    for d in diags {
+        if d.severity == "error" {
+            return true
+        }
+    }
+    false
+}
+
+fn has_line(lines: Vec<u64>, target: u64) -> bool {
+    for n in lines {
+        if n == target {
+            return true
+        }
+    }
+    false
+}
+
+fn count_ok(checks: Vec<CheckItem>) -> u64 {
+    let n = 0u64
+    for c in checks {
+        if c.ok {
+            n = n + 1
+        }
+    }
+    n
+}
+
+fn finish_grade(
+    base_xp: u64,
+    req: GradeRequest,
+    move checks: Vec<CheckItem>,
+    move diagnostics: Vec<Diagnostic>,
+    pass_msg: str,
+    fail_msg: str,
+) -> GradeResult {
+    let score = count_ok(checks)
+    let max_score = checks.len()
+    let passed = score == max_score && max_score > 0 && !has_errors(diagnostics)
+    let xp = if passed {
+        compute_quest_xp(base_xp, req.streak, AttemptFlags {
+            first_try: req.first_try,
+            used_hint: req.used_hint,
+        })
+    } else {
+        XpAward { base_xp: 0u64, combo_bonus: 0u64, total_xp: 0u64 }
+    }
+    GradeResult {
+        passed: passed,
+        score: score,
+        max_score: max_score,
+        xp_awarded: xp.total_xp,
+        combo_bonus: xp.combo_bonus,
+        summary: if passed { pass_msg.clone() } else { fail_msg.clone() },
+        checks: move checks,
+        diagnostics: move diagnostics,
+    }
+}
+
+fn check_eval_call(code: str, call_expr: str, expected: str) -> CheckItem {
+    let run = eval_blood_code(RunRequest {
+        code: code.clone(),
+        call_expr: call_expr.clone(),
+    })
+    if !run.error.is_empty() {
+        return CheckItem {
+            label: "`$call_expr` → expected `$expected`",
+            ok: false,
+            detail: "Runtime error: ${run.error}",
+        }
+    }
+    let ok = run.result_value == expected
+    CheckItem {
+        label: "`$call_expr` → `${run.result_value}` (expected `$expected`)",
+        ok: ok,
+        detail: if ok {
+            "Returned `${run.result_value}` (${run.result_type})."
+        } else {
+            "Your function returned `${run.result_value}`, expected `$expected`."
+        },
+    }
+}
+
+fn has_box_of_type(boxes: Vec<BoxSnapshot>, name: str, expected_ty: str) -> bool {
+    for b in boxes {
+        if b.name == name && b.ty == expected_ty {
+            return true
+        }
+    }
+    false
+}
+
+pub fn grade_quest(req: GradeRequest) -> GradeResult {
+    let checks: Vec<CheckItem> = Vec.new()
+    let qid = req.quest_id
+    let code = req.code
+
+    if qid == "c0-q1" {
+        let diags = lint_blood_code(code)
+        let run = eval_blood_code(RunRequest { code: code.clone(), call_expr: "demo()" })
+        let printed_ok = run.error.is_empty() && run.stdout.len() >= 1
+        let ret_ok = run.error.is_empty() && run.result_value == "42u64"
+        checks.push(CheckItem {
+            label: "Prints at least one line with `println(...)`",
+            ok: printed_ok,
+            detail: if printed_ok {
+                "Printed: \"${run.stdout[0]}\""
+            } else if !run.error.is_empty() {
+                "Error: ${run.error}"
+            } else {
+                "Call `println(\"Hello, Blood!\")` inside `demo()` so you see live output."
+            },
+        })
+        checks.push(CheckItem {
+            label: "`demo()` returns `42u64`",
+            ok: ret_ok,
+            detail: if ret_ok {
+                "Returned `42u64` (u64)."
+            } else if !run.error.is_empty() {
+                "Error: ${run.error}"
+            } else {
+                "Got `${run.result_value}` — put `42u64` as the last line inside `demo()`."
+            },
+        })
+        return finish_grade(
+            40u64, req, move checks, move diags,
+            "You ran your first real Blood program! You saw live printed output AND a real returned value (`42u64`).",
+            "Make sure `demo()` calls `println(\"...\")` and ends with `42u64`.",
+        )
+    }
+
+    if qid == "c0-q2" {
+        let diags = lint_blood_code(code)
+        let run = eval_blood_code(RunRequest { code: code.clone(), call_expr: "inspect_boxes()" })
+        let has_hero = run.error.is_empty() && has_box_of_type(run.boxes, "hero", "str")
+        let has_level = run.error.is_empty() && has_box_of_type(run.boxes, "level", "u64")
+        let has_ready = run.error.is_empty() && has_box_of_type(run.boxes, "ready", "bool")
+        let ret_str = run.error.is_empty() && run.result_type == "str" && run.result_value != "\"\""
+        checks.push(CheckItem {
+            label: "Creates box `hero` holding text (`str`)",
+            ok: has_hero,
+            detail: if !run.error.is_empty() { run.error.clone() } else { "Write `let hero = \"Dan\"` (any name in quotes)." },
+        })
+        checks.push(CheckItem {
+            label: "Creates box `level` holding a whole number (`u64`)",
+            ok: has_level,
+            detail: "Write `let level: u64 = 1u64`.",
+        })
+        checks.push(CheckItem {
+            label: "Creates box `ready` holding `true` or `false` (`bool`)",
+            ok: has_ready,
+            detail: "Write `let ready: bool = true`.",
+        })
+        checks.push(CheckItem {
+            label: "`inspect_boxes()` returns `hero` (`str`)",
+            ok: ret_str,
+            detail: "Put `hero` on the last line so the function hands back your text box.",
+        })
+        return finish_grade(
+            45u64, req, move checks, move diags,
+            "Boxes built! Look at the live Boxes in Memory below — every variable has a label, a type (`str`, `u64`, `bool`), and a value.",
+            "Create all 3 labeled boxes (`hero`, `level`, `ready`) inside `inspect_boxes()` and return `hero`.",
+        )
+    }
+
+    if qid == "c0-q3" {
+        let diags = lint_blood_code(code)
+        let run = eval_blood_code(RunRequest { code: code.clone(), call_expr: "level_up()" })
+        let updated = code.contains("xp =") && !code.contains("let xp = xp")
+        let val_ok = run.error.is_empty() && run.result_value == "70u64"
+        checks.push(CheckItem {
+            label: "Creates `let xp: u64 = 10u64`",
+            ok: code.contains("let xp"),
+            detail: "Start by creating the box: `let xp: u64 = 10u64`.",
+        })
+        checks.push(CheckItem {
+            label: "Updates `xp` without writing `let` again (`xp = ...`)",
+            ok: updated,
+            detail: "Update the existing box with `xp = xp + 25u64` and `xp = xp * 2u64`.",
+        })
+        checks.push(CheckItem {
+            label: "`level_up()` evaluates to `70u64` (got `${run.result_value}`)",
+            ok: val_ok,
+            detail: if !run.error.is_empty() { run.error.clone() } else { "(10 + 25) * 2 = 70u64." },
+        })
+        return finish_grade(
+            50u64, req, move checks, move diags,
+            "Nice math! Check the step-by-step trace below to see `xp` change from `10u64` → `35u64` → `70u64`.",
+            "Update `xp` step by step so `level_up()` returns `70u64`.",
+        )
+    }
+
+    if qid == "c0-q4" {
+        let diags = lint_blood_code(code)
+        checks.push(check_eval_call(code, "badge_line(\"Dan\", 3u64)", "\"Dan · Lv.3\""))
+        checks.push(check_eval_call(code, "badge_line(\"Ada\", 9u64)", "\"Ada · Lv.9\""))
+        checks.push(CheckItem {
+            label: "Uses `$$hero` and `$$level` string interpolation",
+            ok: code.contains("$$hero") && code.contains("$$level"),
+            detail: "Return `\"$$hero · Lv.$$level\"` so Blood drops both boxes right into the string.",
+        })
+        return finish_grade(
+            55u64, req, move checks, move diags,
+            "String interpolation mastered! Your function dynamically built real output for every input we fed it.",
+            "Return `\"$$hero · Lv.$$level\"` from `badge_line` and click Run to see the live output.",
+        )
+    }
+
+    if qid == "c0-q5" {
+        let diags = lint_blood_code(code)
+        checks.push(CheckItem {
+            label: "Declares `pub fn triple(n: u64) -> u64`",
+            ok: code.contains("fn triple") && code.contains("-> u64"),
+            detail: "Write `pub fn triple(n: u64) -> u64 { n * 3u64 }`.",
+        })
+        checks.push(check_eval_call(code, "triple(4u64)", "12u64"))
+        checks.push(check_eval_call(code, "triple(0u64)", "0u64"))
+        checks.push(check_eval_call(code, "triple(7u64)", "21u64"))
+        return finish_grade(
+            60u64, req, move checks, move diags,
+            "Your first live function! `blood_forge.wasm` actually called `triple` with 3 inputs and got `12u64`, `0u64`, and `21u64`.",
+            "Check your `triple(n: u64) -> u64` recipe — it should return `n * 3u64`.",
+        )
+    }
+
+    if qid == "c0-q6" {
+        let diags = lint_blood_code(code)
+        checks.push(check_eval_call(code, "add_bonus(10u64)", "35u64"))
+        checks.push(check_eval_call(code, "final_score(10u64)", "70u64"))
+        checks.push(check_eval_call(code, "final_score(0u64)", "50u64"))
+        checks.push(CheckItem {
+            label: "`final_score` calls `add_bonus(...)`",
+            ok: code.contains("add_bonus("),
+            detail: "Inside `final_score(points)`, call `add_bonus(points)` instead of rewriting `+ 25u64`.",
+        })
+        return finish_grade(
+            65u64, req, move checks, move diags,
+            "Function composition unlocked! Click 'Run & Inspect' to watch the live Call Trace jump from `final_score` into `add_bonus` and back.",
+            "Make `add_bonus(base)` return `base + 25u64`, and make `final_score(points)` call `add_bonus(points) * 2u64`.",
+        )
+    }
+
+    if qid == "c0-q7" {
+        let diags = lint_blood_code(code)
+        checks.push(check_eval_call(code, "health_status(80u64)", "\"Healthy\""))
+        checks.push(check_eval_call(code, "health_status(20u64)", "\"Low\""))
+        checks.push(check_eval_call(code, "health_status(0u64)", "\"Defeated\""))
+        return finish_grade(
+            70u64, req, move checks, move diags,
+            "All 3 decision branches work live! Your code now chooses different outputs based on `hp`.",
+            "Check the 3 cases: `hp >= 50u64` → `\"Healthy\"`, `hp > 0u64` → `\"Low\"`, `else` → `\"Defeated\"`.",
+        )
+    }
+
+    if qid == "c0-boss" {
+        let diags = lint_blood_code(code)
+        let run = eval_blood_code(RunRequest { code: code.clone(), call_expr: "player_card(\"Dan\", 7u64)" })
+        let has_passing_test = run.tests.len() >= 1 && run.ok
+        checks.push(check_eval_call(code, "player_card(\"Dan\", 1u64)", "\"Dan (Rookie)\""))
+        checks.push(check_eval_call(code, "player_card(\"Dan\", 7u64)", "\"Dan (Veteran)\""))
+        checks.push(CheckItem {
+            label: "Includes a live `test \"...\"` block whose `assert` actually passed",
+            ok: has_passing_test && code.contains("assert "),
+            detail: if run.tests.len() == 0 {
+                "Add `test \"card\" { assert player_card(\"Dan\", 1u64) == \"Dan (Rookie)\" }`."
+            } else if !run.ok {
+                "Your test failed: ${run.error}"
+            } else {
+                "Executed ${run.tests.len()} test block(s) — all assertions passed!"
+            },
+        })
+        return finish_grade(
+            120u64, req, move checks, move diags,
+            "DAY ZERO BOSS DEFEATED! Your Blood functions AND your inline `test` block just ran live inside `blood_forge.wasm`!",
+            "Check the live outputs for `player_card(\"Dan\", 1u64)` and `player_card(\"Dan\", 7u64)` plus your `test` block.",
+        )
+    }
+
+    if qid == "c1-q1" {
+        let diags = lint_blood_code(code)
+        checks.push(CheckItem {
+            label: "No `let mut` (Blood `let` is mutable by default)",
+            ok: !code.contains("let mut"),
+            detail: "Remove `mut` from `let` bindings.",
+        })
+        checks.push(CheckItem {
+            label: "Uses `.len()` method (Law 2)",
+            ok: code.contains(".len()"),
+            detail: "Length is a method `.len()`, not a `.len` field.",
+        })
+        checks.push(CheckItem {
+            label: "Uses dot paths instead of `::`",
+            ok: !code.contains("::"),
+            detail: "Replace any `::` with `.`.",
+        })
+        checks.push(CheckItem {
+            label: "Declares `pub fn count_chars`",
+            ok: code.contains("fn count_chars"),
+            detail: "Keep the `count_chars` function signature.",
+        })
+        return finish_grade(
+            60u64, req, move checks, move diags,
+            "Clean Blood! You mastered Law 1 (`let` is mutable), Law 2 (`.len()`), and dot paths.",
+            "Almost there — check the Blood compiler diagnostics below.",
+        )
+    }
+
+    if qid == "c1-q2" {
+        let diags = lint_blood_code(code)
+        checks.push(CheckItem {
+            label: "Uses `@derive(Copy)` on value enum/struct",
+            ok: code.contains("@derive(Copy"),
+            detail: "Annotate small value types with `@derive(Copy)`.",
+        })
+        checks.push(CheckItem {
+            label: "Matches `.Some(` and `.None` variants",
+            ok: code.contains(".Some(") && code.contains(".None"),
+            detail: "Blood uses `.Some(v)` and `.None` (never bare `Some`).",
+        })
+        checks.push(CheckItem {
+            label: "Exhaustive `match` expression",
+            ok: code.contains("match "),
+            detail: "Use `match` to handle every variant.",
+        })
+        return finish_grade(
+            75u64, req, move checks, move diags,
+            "Nice match! Leading-dot variants like `.Some(v)` keep Blood pattern matching concise and unambiguous.",
+            "Check your `@derive(Copy)` attribute and `.Some(...)` / `.None` arms.",
+        )
+    }
+
+    if qid == "c1-q3" {
+        let diags = lint_blood_code(code)
+        checks.push(CheckItem {
+            label: "Stateful `loop (` header with typed accumulator",
+            ok: code.contains("loop (") && code.contains(": u64"),
+            detail: "Declare typed loop state: `loop (i: u64 = 1, acc: u64 = 0)`.",
+        })
+        checks.push(CheckItem {
+            label: "Exits with `break acc`",
+            ok: code.contains("break acc"),
+            detail: "`break val` returns the loop's expression value.",
+        })
+        checks.push(CheckItem {
+            label: "Advances state with `continue(`",
+            ok: code.contains("continue("),
+            detail: "Pass all loop state variables to `continue(i + 1, acc + i)`.",
+        })
+        return finish_grade(
+            80u64, req, move checks, move diags,
+            "Loop mastered! Stateful `loop (...)` + `continue(...)` gives zero-overhead iteration without guaranteed tail calls.",
+            "Make sure your `loop (...)` declares typed state and ends paths in `break acc` or `continue(...)`.",
+        )
+    }
+
+    if qid == "c1-boss" {
+        let diags = lint_blood_code(code)
+        checks.push(CheckItem {
+            label: "Defines `pub fn calc_xp(base: u64, streak: u64) -> u64`",
+            ok: code.contains("pub fn calc_xp") && code.contains("-> u64"),
+            detail: "Export `calc_xp` returning `u64`.",
+        })
+        checks.push(CheckItem {
+            label: "Caps or scales streak bonus with typed literals",
+            ok: code.contains("streak") && (code.contains("if ") || code.contains("std.num.min")),
+            detail: "Use `if` or `std.num.min` to compute the streak bonus.",
+        })
+        checks.push(CheckItem {
+            label: "Includes an inline `test \"...\"` block with `assert`",
+            ok: code.contains("test \"") && code.contains("assert "),
+            detail: "Blood tests live right alongside code using `test \"name\" { assert ... }`.",
+        })
+        checks.push(CheckItem {
+            label: "Zero Blood compiler errors",
+            ok: !has_errors(diags),
+            detail: "Fix any `let mut`, `::`, or `.len` errors.",
+        })
+        return finish_grade(
+            150u64, req, move checks, move diags,
+            "BOSS DEFEATED! You forged a clean, tested Blood function using the 5 Core Laws.",
+            "The Chapter 1 Boss still stands — satisfy every check and clear diagnostics.",
+        )
+    }
+
+    if qid == "c2-q1" {
+        let diags = lint_blood_code(code)
+        checks.push(CheckItem {
+            label: "Calls `bump(mut score)` with explicit `mut` at call site",
+            ok: code.contains("bump(mut score)") && !code.contains("bump(score)"),
+            detail: "Law 1: callers must repeat `mut` when lending exclusive write access (`bump(mut score)`).",
+        })
+        checks.push(CheckItem {
+            label: "Transfers ownership via `archive(move label)` at call site",
+            ok: code.contains("archive(move label)") && !code.contains("archive(label)"),
+            detail: "Law 1: callers must repeat `move` when handing off ownership (`archive(move label)`).",
+        })
+        checks.push(CheckItem {
+            label: "Zero Blood compiler errors",
+            ok: !has_errors(diags),
+            detail: "Ensure valid Blood syntax.",
+        })
+        return finish_grade(
+            85u64, req, move checks, move diags,
+            "Ownership crystal clear! Repeating `mut` and `move` at call sites makes auditing mutations effortless.",
+            "Add the missing `mut` and `move` markers at the function call sites.",
+        )
+    }
+
+    if qid == "c2-q2" {
+        let ok_choice = req.choice == "b"
+        checks.push(CheckItem {
+            label: "Identifies zero-clone `get_view` borrow",
+            ok: ok_choice,
+            detail: "`get_view` borrows a `view` without allocating, whereas `Vec.get` and `Map.get` clone.",
+        })
+        let empty_diags: Vec<Diagnostic> = Vec.new()
+        return finish_grade(
+            70u64, req, move checks, move empty_diags,
+            "Spot on! In Blood, `get_view` / `v[i]` borrow in place, while `Vec.get` / `Map.get` clone — knowing this prevents hidden copies.",
+            "Not quite — check Blood's Clone Ladder: `get_view` borrows, while `.get()` clones.",
+        )
+    }
+
+    if qid == "c2-q3" {
+        let diags = lint_blood_code(code)
+        checks.push(CheckItem {
+            label: "Declares `needs { std.sys.Fs }` capability",
+            ok: code.contains("needs { std.sys.Fs }"),
+            detail: "Every function using filesystem I/O must declare `needs { std.sys.Fs }`.",
+        })
+        checks.push(CheckItem {
+            label: "Declares `fails { std.sys.IoError }` error row",
+            ok: code.contains("fails { std.sys.IoError }"),
+            detail: "List typed failures in `fails { ... }`.",
+        })
+        checks.push(CheckItem {
+            label: "Propagates with `?` or defaults with `??`",
+            ok: code.contains("?") || code.contains("??"),
+            detail: "Use `?` to propagate `IoError` or `??` to provide a fallback.",
+        })
+        return finish_grade(
+            90u64, req, move checks, move diags,
+            "Effect signature verified! Anyone auditing `load_config` now sees its exact I/O and error contract in one line.",
+            "Check that `needs { std.sys.Fs }`, `fails { std.sys.IoError }`, and `?` / `??` are all present.",
+        )
+    }
+
+    if qid == "c2-boss" {
+        let diags = lint_blood_code(code)
+        checks.push(CheckItem {
+            label: "Registers cleanup with `defer`",
+            ok: code.contains("defer "),
+            detail: "`defer` runs in reverse on normal exit, `return`, and `?` failures.",
+        })
+        checks.push(CheckItem {
+            label: "Consumes linear `fd` via `close_quiet(move fd)`",
+            ok: code.contains("close_quiet(move fd)"),
+            detail: "`std.os.Fd` is a `linear` type — it MUST be consumed exactly once.",
+        })
+        checks.push(CheckItem {
+            label: "Propagates write failure with `?`",
+            ok: code.contains("write_all(fd,") && code.contains("?"),
+            detail: "Use `?` on `write_all` so `defer` still closes `fd` if writing fails.",
+        })
+        return finish_grade(
+            175u64, req, move checks, move diags,
+            "BOSS DEFEATED! Your `linear` file descriptor can never leak — even when `write_all` fails midway.",
+            "Make sure `defer std.sys.Fs.close_quiet(move fd)` runs before `write_all(fd, ...)?`.",
+        )
+    }
+
+    if qid == "c3-q1" {
+        let hit_net = has_line(req.selected_lines, 5u64)
+        let hit_ffi = has_line(req.selected_lines, 7u64)
+        let clean = req.selected_lines.len() == 2 && hit_net && hit_ffi
+        checks.push(CheckItem {
+            label: "Flagged Line 5: Sneaky `.Net` + `.Env` capability grant on a math package",
+            ok: hit_net,
+            detail: "A pure math library has zero reason to request `.Net` or `.Env`!",
+        })
+        checks.push(CheckItem {
+            label: "Flagged Line 7: Wildcard `allow_ffi: true` bypass",
+            ok: hit_ffi,
+            detail: "`allow_ffi: true` lets a dependency call arbitrary C symbols.",
+        })
+        checks.push(CheckItem {
+            label: "Zero false positives (only flagged the 2 risky lines)",
+            ok: clean,
+            detail: "Select exactly Lines 5 and 7.",
+        })
+        let empty_diags: Vec<Diagnostic> = Vec.new()
+        return finish_grade(
+            100u64, req, move checks, move empty_diags,
+            "Sharp audit! In Blood, `package.blood` is your first security checkpoint — external deps get zero capabilities unless explicitly granted.",
+            "Click exactly the 2 lines in `package.blood` that grant unnecessary OS or FFI privileges.",
+        )
+    }
+
+    if qid == "c3-q2" {
+        let hit_wrap = has_line(req.selected_lines, 4u64)
+        let hit_catch = has_line(req.selected_lines, 9u64)
+        let clean = req.selected_lines.len() == 2 && hit_wrap && hit_catch
+        checks.push(CheckItem {
+            label: "Flagged Line 4: Unchecked negative `delta.to_u64()` wrap trap",
+            ok: hit_wrap,
+            detail: "In Blood, `(-4).to_u64()` wraps to `18446744073709551612` instead of trapping! Clamp with `std.num.max(delta, 0)` first.",
+        })
+        checks.push(CheckItem {
+            label: "Flagged Line 9: `SilentCatch` swallowing `IoError`",
+            ok: hit_catch,
+            detail: "`catch { _ => () }` hides disk/permission failures completely.",
+        })
+        checks.push(CheckItem {
+            label: "Zero false positives (exactly Lines 4 and 9)",
+            ok: clean,
+            detail: "Select only the two buggy lines.",
+        })
+        let empty_diags: Vec<Diagnostic> = Vec.new()
+        return finish_grade(
+            105u64, req, move checks, move empty_diags,
+            "Caught both AI-code traps! Always audit integer sign casts (`to_u64`) and catch-all error swallows.",
+            "Inspect Lines 4 and 9 carefully — look for a silent integer wrap and an empty catch-all.",
+        )
+    }
+
+    if qid == "c3-q3" {
+        let hit_pipe = has_line(req.selected_lines, 3u64)
+        let hit_tar = has_line(req.selected_lines, 6u64)
+        let clean = req.selected_lines.len() == 2 && hit_pipe && hit_tar
+        checks.push(CheckItem {
+            label: "Flagged Line 3: Executing unverified remote bytes (`curl | sh`)",
+            ok: hit_pipe,
+            detail: "Download first, inspect, and verify `SHA256SUMS.txt` before executing (just like Blood's real `install.sh`!).",
+        })
+        checks.push(CheckItem {
+            label: "Flagged Line 6: Extracting tar archive without path-traversal check",
+            ok: hit_tar,
+            detail: "Always inspect `tar -tf` for absolute paths (`/*`), `..` segments, and symlinks before unpacking.",
+        })
+        checks.push(CheckItem {
+            label: "Zero false positives (exactly Lines 3 and 6)",
+            ok: clean,
+            detail: "Select only the two unsafe installer lines.",
+        })
+        let empty_diags: Vec<Diagnostic> = Vec.new()
+        return finish_grade(
+            110u64, req, move checks, move empty_diags,
+            "Supply-chain audit passed! Checking checksums and archive paths before execution protects your machine from tampered releases.",
+            "Look for the two classic installer hazards: unverified pipe-to-shell and unchecked archive extraction.",
+        )
+    }
+
+    if qid == "c3-boss" {
+        let hit_env = has_line(req.selected_lines, 3u64)
+        let hit_secret = has_line(req.selected_lines, 8u64)
+        let hit_catch = has_line(req.selected_lines, 13u64)
+        let clean = req.selected_lines.len() == 3 && hit_env && hit_secret && hit_catch
+        checks.push(CheckItem {
+            label: "Flagged Line 3: Unnecessary `std.sys.Env` + `std.sys.Net` in a formatting helper",
+            ok: hit_env,
+            detail: "Classic capability creep: a formatter should be pure (no `needs`).",
+        })
+        checks.push(CheckItem {
+            label: "Flagged Line 8: Hardcoded secret token in source code",
+            ok: hit_secret,
+            detail: "Never hardcode API keys/tokens in code or chat — use OS keychain or env at runtime.",
+        })
+        checks.push(CheckItem {
+            label: "Flagged Line 13: Silent error swallow masking failed verification",
+            ok: hit_catch,
+            detail: "Swallowing verification failures turns a fail-closed check into fail-open!",
+        })
+        checks.push(CheckItem {
+            label: "Zero false positives (exactly 3 lines flagged)",
+            ok: clean,
+            detail: "Flag Lines 3, 8, and 13 only.",
+        })
+        let empty_diags: Vec<Diagnostic> = Vec.new()
+        return finish_grade(
+            200u64, req, move checks, move empty_diags,
+            "BOSS DEFEATED! You ran a real fail-closed security audit across capabilities, secrets, and error handling.",
+            "Keep auditing — there are exactly 3 real security/correctness defects in this PR.",
+        )
+    }
+
+    if qid == "c4-q1" {
+        let ok_choice = req.choice == "c"
+        checks.push(CheckItem {
+            label: "Picks Streamable HTTP `/mcp` + OAuth sign-in (no secrets in chat)",
+            ok: ok_choice,
+            detail: "Antigravity supports Streamable HTTP (`/mcp`) with automatic OAuth PKCE — keeping credentials completely out of chat history.",
+        })
+        let empty_diags: Vec<Diagnostic> = Vec.new()
+        return finish_grade(
+            80u64, req, move checks, move empty_diags,
+            "Exact match! That's the same clean pattern we just used to connect `https://vpages.site/mcp` safely.",
+            "Remember: Antigravity uses Streamable HTTP (`/mcp`, not legacy `/sse`) and never puts secrets in chat.",
+        )
+    }
+
+    if qid == "c4-q2" {
+        let diags = audit_mcp_json(code)
+        checks.push(CheckItem {
+            label: "Valid JSON parsed by Blood `std.json`",
+            ok: !has_errors(diags),
+            detail: "Blood's real `std.json.decode` validates your JSON syntax and schema.",
+        })
+        checks.push(CheckItem {
+            label: "Defines `mcpServers` with a `vpages` entry",
+            ok: code.contains("\"mcpServers\"") && code.contains("\"vpages\""),
+            detail: "Name your server `\"vpages\"` inside `\"mcpServers\"`.",
+        })
+        checks.push(CheckItem {
+            label: "Points `url` to `https://vpages.site/mcp`",
+            ok: code.contains("https://vpages.site/mcp"),
+            detail: "Use the Streamable HTTP endpoint `https://vpages.site/mcp`.",
+        })
+        return finish_grade(
+            110u64, req, move checks, move diags,
+            "Connector wired! Your `mcp_config.json` passed Blood's real `std.json` schema & secret audit.",
+            "Fix the diagnostics below so `mcp_config.json` is valid JSON pointing `vpages` to `https://vpages.site/mcp`.",
+        )
+    }
+
+    if qid == "c4-q3" {
+        let diags = audit_plugin_json(code)
+        checks.push(CheckItem {
+            label: "Valid `plugin.json` with zero unknown fields",
+            ok: !has_errors(diags),
+            detail: "Antigravity silently discards unknown top-level fields — keep `mcp_config.json` in its own sibling file!",
+        })
+        checks.push(CheckItem {
+            label: "Lowercase kebab-case `name` (`vpages`)",
+            ok: code.contains("\"name\"") && code.contains("\"vpages\""),
+            detail: "Set `\"name\": \"vpages\"`.",
+        })
+        checks.push(CheckItem {
+            label: "Includes clear `description` and `displayName`",
+            ok: code.contains("\"description\"") && code.contains("\"displayName\""),
+            detail: "Provide both `displayName` and a helpful `description`.",
+        })
+        return finish_grade(
+            115u64, req, move checks, move diags,
+            "Plugin packaged! Pair this `plugin.json` with `mcp_config.json` under `~/.gemini/config/plugins/vpages/` and you're live.",
+            "Fix the `plugin.json` errors reported by Blood's auditor below.",
+        )
+    }
+
+    if qid == "c4-boss" {
+        let diags = lint_blood_code(code)
+        checks.push(CheckItem {
+            label: "Locks down OS access with `caps: []`",
+            ok: code.contains("caps: []"),
+            detail: "A pure Wasm computation engine needs zero host OS capabilities (`caps: []`).",
+        })
+        checks.push(CheckItem {
+            label: "Whitelists exported Wasm symbols (`symbols: [\"bf_*\"]`)",
+            ok: code.contains("symbols:") && code.contains("bf_*"),
+            detail: "Blood refuses to emit `@export` functions unless admitted in `ffi.symbols`.",
+        })
+        checks.push(CheckItem {
+            label: "Exports Wasm linear memory (`--export-memory`)",
+            ok: code.contains("--export-memory"),
+            detail: "Browser JavaScript needs `--export-memory` to read/write buffers via `blood_alloc`.",
+        })
+        return finish_grade(
+            225u64, req, move checks, move diags,
+            "FINAL BOSS DEFEATED! You just configured the exact zero-capability Blood-to-Wasm manifest powering this very web app!",
+            "Check `caps: []`, `symbols: [\"bf_*\"]`, and `ld_flags: [\"--export-memory\"]`.",
+        )
+    }
+
+    let empty_diags: Vec<Diagnostic> = Vec.new()
+    checks.push(CheckItem {
+        label: "Known quest ID",
+        ok: false,
+        detail: "Unknown quest `$qid`.",
+    })
+    finish_grade(0u64, req, move checks, move empty_diags, "", "Unknown quest ID.")
+}

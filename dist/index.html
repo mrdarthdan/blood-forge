@@ -1,0 +1,368 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Blood Forge — Learn Blood, Auditing &amp; MCP</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top HUD -->
+    <header class="hud">
+      <div class="hud-left">
+        <button class="brand" id="btn-home" title="Back to Quest Map">
+          <span class="brand-emblem">🩸</span>
+          <span class="brand-text">
+            <strong>BLOOD FORGE</strong>
+            <small>Bite-Sized Blood · Auditing · MCP</small>
+          </span>
+        </button>
+        <div class="wasm-pill loading" id="wasm-pill" title="Powered by real Blood compiled to WebAssembly">
+          <span class="dot"></span>
+          <span id="wasm-status-text">Loading blood_forge.wasm…</span>
+        </div>
+      </div>
+
+      <nav class="hud-nav" aria-label="Main navigation">
+        <button class="nav-tab active" data-view="map">🗺️ Quest Map</button>
+        <button class="nav-tab" data-view="workbench">⚔️ Workbench</button>
+        <button class="nav-tab" data-view="sandbox">🛡️ Live Auditor</button>
+        <button class="nav-tab" data-view="source">📜 Audit This App</button>
+        <button class="nav-tab glossary-trigger" id="btn-open-glossary" type="button">📖 Glossary</button>
+      </nav>
+
+      <div class="hud-right">
+        <button class="account-pill" id="btn-account" type="button" title="Sign in to sync progress across devices via Supabase Postgres">
+          <span class="sync-dot" id="sync-dot"></span>
+          <span id="account-label">☁️ Sign In</span>
+        </button>
+        <div class="stat-pill streak-pill" title="Consecutive first-try quest streak (adds combo XP)">
+          <span>🔥</span>
+          <strong id="hud-streak">0</strong>
+        </div>
+        <div class="xp-block">
+          <div class="xp-meta">
+            <span class="rank-badge" id="hud-rank">Lv. 1 · Novice Scribe</span>
+            <span class="xp-nums" id="hud-xp">0 / 200 XP</span>
+          </div>
+          <div class="xp-track">
+            <div class="xp-fill" id="hud-xp-fill" style="width: 0%"></div>
+          </div>
+        </div>
+      </div>
+    </header>
+
+    <!-- Main View Container -->
+    <main class="main-area">
+      <!-- VIEW 1: QUEST MAP -->
+      <section class="view active" id="view-map">
+        <div class="hero-resume" id="hero-resume">
+          <div class="hero-copy">
+            <div class="hero-eyebrow" id="hero-eyebrow">⚡ 2–4 MIN BITE-SIZED QUESTS · AUTO-SAVED</div>
+            <h1 id="hero-title">Forge Your Blood &amp; Auditing Skills</h1>
+            <p id="hero-desc">
+              Jump in for 3 minutes, solve a real Blood or MCP challenge graded by a compiled
+              <code>blood_forge.wasm</code> engine, switch tasks anytime, and pick up right where you left off.
+            </p>
+            <div class="hero-actions">
+              <button class="btn btn-primary btn-lg" id="btn-resume-quest">▶ Start Next Quest</button>
+              <button class="btn btn-ghost" id="btn-open-sandbox">🛡️ Open Live MCP / Blood Auditor</button>
+            </div>
+          </div>
+          <div class="hero-stats-card">
+            <div class="hero-ring-row">
+              <div class="stat-box">
+                <span class="stat-label">Quests</span>
+                <span class="stat-val" id="map-quests-count">0 / 24</span>
+              </div>
+              <div class="stat-box">
+                <span class="stat-label">Total XP</span>
+                <span class="stat-val gold" id="map-total-xp">0</span>
+              </div>
+              <div class="stat-box">
+                <span class="stat-label">Wasm Calls</span>
+                <span class="stat-val cyan" id="map-wasm-calls">0</span>
+              </div>
+            </div>
+            <div class="relics-strip">
+              <div class="relics-title">Unlocked Relics</div>
+              <div class="relics-grid" id="relics-grid"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="chapters-grid" id="chapters-grid"></div>
+
+        <footer class="map-footer">
+          <div class="footer-note" id="footer-sync-note">
+            Progress auto-saves locally (sign in for permanent Postgres cloud sync). Every check, interpreter run, and JSON/MCP audit executes inside real
+            <strong>Blood 0.0.21 WebAssembly</strong> with <code>caps: []</code>.
+          </div>
+          <div class="footer-actions">
+            <button class="btn btn-sm btn-ghost" id="btn-export-save">⬇ Export Progress</button>
+            <button class="btn btn-sm btn-ghost" id="btn-import-save">⬆ Import Progress</button>
+            <button class="btn btn-sm btn-danger-ghost" id="btn-reset-save">↺ Reset Progress</button>
+            <input type="file" id="import-file-input" accept="application/json" hidden />
+          </div>
+        </footer>
+      </section>
+
+      <!-- VIEW 2: BOOT.DEV-STYLE SPLIT WORKBENCH -->
+      <section class="view" id="view-workbench">
+        <div class="wb-topbar">
+          <button class="btn btn-sm btn-ghost" id="wb-back-map">← Quest Map</button>
+          <div class="wb-breadcrumb">
+            <span class="wb-chapter-tag" id="wb-chapter-tag">Chapter 1</span>
+            <strong id="wb-quest-title">Quest Title</strong>
+            <span class="pill-time" id="wb-time">2 min</span>
+            <span class="pill-xp" id="wb-xp-reward">+60 XP</span>
+          </div>
+          <div class="wb-nav-btns">
+            <button class="btn btn-sm btn-ghost" id="wb-prev">← Prev</button>
+            <button class="btn btn-sm btn-ghost" id="wb-next">Next →</button>
+          </div>
+        </div>
+
+        <div class="wb-split">
+          <!-- Left Briefing Pane -->
+          <article class="wb-briefing">
+            <div class="quest-type-banner" id="wb-type-banner">CODE FORGE</div>
+            <div class="briefing-body" id="wb-lesson-html"></div>
+            <div class="live-examples-wrap" id="wb-examples"></div>
+
+            <div class="hint-accordion">
+              <div class="hint-controls">
+                <button class="btn btn-sm btn-ghost" id="btn-toggle-hint">💡 Peek Hint</button>
+                <button class="btn btn-sm btn-ghost" id="btn-show-solution">🔑 Load Solution</button>
+                <button class="btn btn-sm btn-ghost" id="btn-reset-code">↺ Reset Starter</button>
+              </div>
+              <div class="hint-box hidden" id="wb-hint-box"></div>
+            </div>
+
+            <div class="why-box hidden" id="wb-why-box">
+              <div class="why-title">✨ Why This Matters in Real Projects</div>
+              <div id="wb-why-text"></div>
+            </div>
+          </article>
+
+          <!-- Right Interactive Forge Pane -->
+          <div class="wb-forge">
+            <!-- Mode A: Code / JSON Editor -->
+            <div class="forge-mode hidden" id="mode-code">
+              <div class="editor-header">
+                <span class="file-tab" id="code-filename">main.blood</span>
+                <span class="editor-tip">Draft auto-saves · Ctrl+Enter to Run</span>
+              </div>
+              <div class="editor-wrap">
+                <div class="line-gutter" id="code-gutter">1</div>
+                <textarea id="code-editor" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off"></textarea>
+              </div>
+            </div>
+
+            <!-- Mode B: Interactive Click-to-Audit Code Reviewer -->
+            <div class="forge-mode hidden" id="mode-audit">
+              <div class="editor-header">
+                <span class="file-tab" id="audit-filename">PR_DIFF.blood</span>
+                <span class="editor-tip" id="audit-selection-count">Click suspicious line(s) to flag them</span>
+              </div>
+              <div class="audit-lines" id="audit-lines"></div>
+            </div>
+
+            <!-- Mode C: Quick Compiler Drill -->
+            <div class="forge-mode hidden" id="mode-drill">
+              <div class="editor-header">
+                <span class="file-tab" id="drill-filename">compiler_drill.blood</span>
+                <span class="editor-tip">Pick the right answer, then Run Check</span>
+              </div>
+              <pre class="drill-code" id="drill-code"></pre>
+              <div class="drill-options" id="drill-options"></div>
+            </div>
+
+            <!-- Live Try-Call Bar (for executable Blood quests) -->
+            <div class="run-bar hidden" id="wb-run-bar">
+              <label class="run-bar-label" for="wb-call-input">Call:</label>
+              <input type="text" id="wb-call-input" class="run-call-input" placeholder='e.g. triple(4u64)' spellcheck="false" />
+              <button class="btn btn-sm btn-cyan" id="btn-run-live">▶ Run &amp; Inspect Output</button>
+            </div>
+
+            <!-- Action Bar -->
+            <div class="forge-actions">
+              <button class="btn btn-primary" id="btn-run-check">⚡ Submit &amp; Grade in Blood Wasm</button>
+              <button class="btn btn-success hidden" id="btn-next-quest-cta">Next Quest →</button>
+              <span class="wasm-timing" id="wasm-timing"></span>
+            </div>
+
+            <!-- Live Execution Output Panel -->
+            <div class="live-output-panel hidden" id="live-output-panel">
+              <div class="console-header">
+                <span id="live-output-title">▶ Live Execution Output (bf_run)</span>
+                <span class="console-badge" id="live-output-badge">IDLE</span>
+              </div>
+              <div class="console-body" id="live-output-body"></div>
+            </div>
+
+            <!-- Console / Diagnostics Output -->
+            <div class="console-panel" id="console-panel">
+              <div class="console-header">
+                <span>$ blood check &amp;&amp; blood test --wasm</span>
+                <span class="console-badge" id="console-badge">READY</span>
+              </div>
+              <div class="console-body" id="console-body">
+                <div class="console-muted">Click <strong>Run Blood Wasm Check</strong> (or press Ctrl+Enter) to grade your solution inside <code>blood_forge.wasm</code>.</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 3: LIVE AUDITOR SANDBOX -->
+      <section class="view" id="view-sandbox">
+        <div class="sandbox-header">
+          <div>
+            <h2>🛡️ Live Blood &amp; MCP Auditor Sandbox</h2>
+            <p>Paste any Blood snippet, <code>mcp_config.json</code>, or <code>plugin.json</code> — audited directly by Blood's compiled <code>std.json</code> and static analyzer in WebAssembly.</p>
+          </div>
+          <div class="sandbox-modes">
+            <button class="mode-chip active" data-audit-mode="run">▶ Run Blood (Live)</button>
+            <button class="mode-chip" data-audit-mode="blood">Lint Blood</button>
+            <button class="mode-chip" data-audit-mode="mcp">mcp_config.json</button>
+            <button class="mode-chip" data-audit-mode="plugin">plugin.json</button>
+          </div>
+        </div>
+
+        <div class="preset-bar">
+          <span class="preset-label">Load preset:</span>
+          <button class="btn btn-xs btn-ghost" data-preset="run-boxes">▶ Boxes &amp; Math</button>
+          <button class="btn btn-xs btn-ghost" data-preset="run-funcs">▶ Calling Functions</button>
+          <button class="btn btn-xs btn-ghost" data-preset="blood-bad">Broken Blood (5 Laws)</button>
+          <button class="btn btn-xs btn-ghost" data-preset="mcp-vpages">vPages MCP (Valid)</button>
+          <button class="btn btn-xs btn-ghost" data-preset="mcp-leaky">Leaky Token + SSE</button>
+          <button class="btn btn-xs btn-ghost" data-preset="plugin-vpages">vPages plugin.json</button>
+          <button class="btn btn-xs btn-ghost" data-preset="plugin-bad">Broken plugin.json</button>
+        </div>
+
+        <div class="sandbox-grid">
+          <div class="sandbox-editor-card">
+            <div class="editor-header">
+              <span class="file-tab" id="sandbox-filename">playground.blood</span>
+              <button class="btn btn-sm btn-primary" id="btn-run-sandbox">▶ Run in Blood Wasm</button>
+            </div>
+            <div class="run-bar" id="sandbox-call-bar">
+              <label class="run-bar-label" for="sandbox-call-input">Call:</label>
+              <input type="text" id="sandbox-call-input" class="run-call-input" placeholder="optional call, e.g. greet(&quot;Dan&quot;)" spellcheck="false" />
+            </div>
+            <textarea id="sandbox-editor" spellcheck="false"></textarea>
+          </div>
+
+          <div class="sandbox-output-card">
+            <div class="console-header">
+              <span>bf_lint() — Blood Wasm Diagnostic Report</span>
+              <span class="console-badge" id="sandbox-badge">WAITING</span>
+            </div>
+            <div class="console-body" id="sandbox-output">
+              <div class="console-muted">Select a preset or paste code on the left, then click <strong>Run Audit in Blood Wasm</strong>.</div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 4: AUDIT THIS APP'S OWN BLOOD SOURCE -->
+      <section class="view" id="view-source">
+        <div class="source-header">
+          <div>
+            <h2>📜 Audit This App's Real Blood Source</h2>
+            <p>
+              Practice auditing on the actual <code>.blood</code> files compiled into <code>blood_forge.wasm</code> running in your browser right now.
+              Notice <code>caps: []</code> in <code>package.blood</code> — this Wasm module has zero OS permissions.
+            </p>
+          </div>
+          <div class="source-file-tabs" id="source-file-tabs"></div>
+        </div>
+        <div class="source-meta-bar" id="source-meta-bar"></div>
+        <div class="source-viewer" id="source-viewer"></div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Plain-English Glossary Modal -->
+  <div class="modal-backdrop hidden" id="glossary-modal" role="dialog" aria-modal="true" aria-labelledby="glossary-title">
+    <div class="modal-sheet">
+      <div class="modal-head">
+        <div>
+          <h2 id="glossary-title">📖 Plain-English Blood &amp; Dev Glossary</h2>
+          <p class="modal-sub">Every weird keyword or symbol decoded — no prior programming experience required.</p>
+        </div>
+        <button class="btn btn-sm btn-ghost" id="btn-close-glossary" aria-label="Close glossary">✕ Close</button>
+      </div>
+      <input type="search" id="glossary-search" class="glossary-search" placeholder="Filter terms (e.g. fn, u64, ->, mut, needs, MCP)…" />
+      <div class="glossary-list" id="glossary-list"></div>
+    </div>
+  </div>
+
+  <!-- Account & Cloud Sync Modal (Supabase Postgres + RLS) -->
+  <div class="modal-backdrop hidden" id="account-modal" role="dialog" aria-modal="true" aria-labelledby="account-modal-title">
+    <div class="modal-sheet modal-compact">
+      <div class="modal-head">
+        <div>
+          <h2 id="account-modal-title">☁️ Account &amp; Cloud Sync</h2>
+          <p class="modal-sub">Permanent progress stored in Supabase Postgres with strict Row-Level Security.</p>
+        </div>
+        <button class="btn btn-sm btn-ghost" id="btn-close-account" aria-label="Close account dialog">✕ Close</button>
+      </div>
+
+      <!-- Signed Out Form (Invite-only: accounts managed via User Admin) -->
+      <div id="auth-signed-out">
+        <form id="auth-form" class="auth-form">
+          <label class="field-label">
+            Email
+            <input type="email" id="auth-email" class="glossary-search" required autocomplete="email" placeholder="you@example.com" />
+          </label>
+          <label class="field-label">
+            Password
+            <input type="password" id="auth-password" class="glossary-search" required minlength="6" autocomplete="current-password" placeholder="Your password" />
+          </label>
+          <div class="auth-msg hidden" id="auth-msg"></div>
+          <button class="btn btn-primary" id="btn-auth-submit" type="submit">Sign In &amp; Sync Progress</button>
+        </form>
+        <p class="auth-note">
+          Invite-only access — use your existing vPages account. Any guest progress in this browser will merge automatically on sign-in.
+        </p>
+      </div>
+
+      <!-- Signed In Panel -->
+      <div id="auth-signed-in" class="hidden">
+        <div class="signed-in-card">
+          <div class="signed-in-row">
+            <span class="stat-label">Signed in as</span>
+            <strong id="signed-in-email">user@example.com</strong>
+          </div>
+          <div class="signed-in-row">
+            <span class="stat-label">Cloud Status</span>
+            <span id="signed-in-sync-status" class="sync-status-text">Synced</span>
+          </div>
+          <div class="signed-in-row">
+            <span class="stat-label">Storage</span>
+            <code>public.bloodforge_progress</code>
+          </div>
+        </div>
+        <div class="concept-callout">
+          <strong>🛡️ Security Note (Auditing Lesson!):</strong> Blood Forge only embeds your project's <em>publishable</em> key — never a secret key. Postgres enforces <code>(select auth.uid()) = user_id</code> on every read and write via Row-Level Security.
+        </div>
+        <div class="auth-actions">
+          <button class="btn btn-cyan" id="btn-sync-now" type="button">🔄 Sync Now</button>
+          <button class="btn btn-danger-ghost" id="btn-sign-out" type="button">Sign Out</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Stack -->
+  <div class="toast-stack" id="toast-stack" aria-live="polite"></div>
+
+  <script src="./sources.js"></script>
+  <script src="./curriculum.js"></script>
+  <script src="./sync.js"></script>
+  <script src="./app.js"></script>
+</body>
+</html>

@@ -1,0 +1,12 @@
+.blood/
+node_modules/
+.DS_Store
+*.swp
+*.swo
+*.o
+*.obj
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp

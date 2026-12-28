@@ -1,0 +1,1075 @@
+namespace blood_forge
+
+@derive(std.Json)
+pub struct RunRequest {
+    code: str
+    call_expr: str = ""
+}
+
+@derive(std.Json)
+pub struct BoxSnapshot {
+    name: str
+    ty: str
+    value: str
+}
+
+@derive(std.Json)
+pub struct TestRun {
+    name: str
+    passed: bool
+    detail: str
+}
+
+@derive(std.Json)
+pub struct RunResponse {
+    ok: bool
+    result_value: str
+    result_type: str
+    ran_label: str
+    stdout: Vec<str>
+    boxes: Vec<BoxSnapshot>
+    trace: Vec<str>
+    tests: Vec<TestRun>
+    error: str
+}
+
+@derive(std.Eq)
+pub enum Val {
+    Unit,
+    U64 { v: u64 },
+    I64 { v: i64 },
+    Bool { v: bool },
+    Str { v: str },
+}
+
+pub fn val_type(v: Val) -> str {
+    match v {
+        Val.Unit => "()",
+        Val.U64 { .. } => "u64",
+        Val.I64 { .. } => "i64",
+        Val.Bool { .. } => "bool",
+        Val.Str { .. } => "str",
+    }
+}
+
+pub fn val_plain(v: Val) -> str {
+    match v {
+        Val.Unit => "()",
+        Val.U64 { v: n } => "$n",
+        Val.I64 { v: n } => "$n",
+        Val.Bool { v: b } => if b { "true" } else { "false" },
+        Val.Str { v: s } => s.clone(),
+    }
+}
+
+pub fn val_display(v: Val) -> str {
+    match v {
+        Val.Unit => "()",
+        Val.U64 { v: n } => "${n}u64",
+        Val.I64 { v: n } => "${n}i64",
+        Val.Bool { v: b } => if b { "true" } else { "false" },
+        Val.Str { v: s } => "\"$s\"",
+    }
+}
+
+struct Tok {
+    kind: str
+    text: str
+    line: u64
+}
+
+struct Binding {
+    name: str
+    val: Val
+}
+
+struct FnDef {
+    name: str
+    params: Vec<str>
+    body_start: u64
+    body_end: u64
+}
+
+struct TestDef {
+    name: str
+    body_start: u64
+    body_end: u64
+}
+
+struct EvalCtx {
+    toks: Vec<Tok>
+    funcs: Vec<FnDef>
+    stdout: Vec<str>
+    trace: Vec<str>
+    last_boxes: Vec<BoxSnapshot>
+    error: str
+    steps: u64
+}
+
+fn is_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+fn is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+fn is_ident_char(b: u8) -> bool {
+    is_alpha(b) || is_digit(b)
+}
+
+fn tokenize(src: str) -> Vec<Tok> {
+    let out: Vec<Tok> = Vec.new()
+    let len = src.len()
+    let i = 0u64
+    let line = 1u64
+
+    while i < len {
+        let b = src.byte(i)
+        if b == 10u8 {
+            line = line + 1
+            i = i + 1
+            continue
+        }
+        if b == 32u8 || b == 9u8 || b == 13u8 {
+            i = i + 1
+            continue
+        }
+        // Line comment //
+        if b == 47u8 && i + 1 < len && src.byte(i + 1) == 47u8 {
+            i = i + 2
+            while i < len && src.byte(i) != 10u8 {
+                i = i + 1
+            }
+            continue
+        }
+        // String literal "..."
+        if b == 34u8 {
+            let start_line = line
+            i = i + 1
+            let buf = std.bytes.Bytes.new()
+            while i < len && src.byte(i) != 34u8 {
+                let c = src.byte(i)
+                if c == 92u8 && i + 1 < len {
+                    let nxt = src.byte(i + 1)
+                    if nxt == 110u8 {
+                        buf.push_byte(10u8)
+                    } else if nxt == 116u8 {
+                        buf.push_byte(9u8)
+                    } else {
+                        buf.push_byte(nxt)
+                    }
+                    i = i + 2
+                } else {
+                    if c == 10u8 { line = line + 1 }
+                    buf.push_byte(c)
+                    i = i + 1
+                }
+            }
+            if i < len && src.byte(i) == 34u8 {
+                i = i + 1
+            }
+            let text = try { buf.to_str()? } catch { std.Malformed { .. } => "<invalid-utf8>" }
+            out.push(Tok { kind: "str", text: move text, line: start_line })
+            continue
+        }
+        // Number literal (optional u64/i64 suffix)
+        if is_digit(b) {
+            let start = i
+            while i < len && is_digit(src.byte(i)) {
+                i = i + 1
+            }
+            let digits = src[start..i].clone()
+            let suffix = "u64"
+            if i + 3 <= len {
+                let tail = src[i..i + 3]
+                if tail == "u64" || tail == "i64" {
+                    suffix = tail.clone()
+                    i = i + 3
+                }
+            }
+            out.push(Tok { kind: suffix, text: move digits, line: line })
+            continue
+        }
+        // Identifier or keyword
+        if is_alpha(b) {
+            let start = i
+            while i < len && is_ident_char(src.byte(i)) {
+                i = i + 1
+            }
+            let word = src[start..i].clone()
+            out.push(Tok { kind: "id", text: move word, line: line })
+            continue
+        }
+        // Two-char symbols
+        if i + 1 < len {
+            let two = src[i..i + 2]
+            if two == "->" || two == "==" || two == "!=" || two == "<=" || two == ">=" || two == "&&" || two == "||" {
+                out.push(Tok { kind: "sym", text: two.clone(), line: line })
+                i = i + 2
+                continue
+            }
+        }
+        // Single-char symbol
+        let one = src[i..i + 1].clone()
+        out.push(Tok { kind: "sym", text: move one, line: line })
+        i = i + 1
+    }
+    out
+}
+
+fn find_matching_brace(toks: Vec<Tok>, open_idx: u64) -> Option<u64> {
+    let depth = 0u64
+    for i in open_idx..toks.len() {
+        if toks[i].kind == "sym" && toks[i].text == "{" {
+            depth = depth + 1
+        } else if toks[i].kind == "sym" && toks[i].text == "}" {
+            if depth == 0 {
+                return .None
+            }
+            depth = depth - 1
+            if depth == 0 {
+                return .Some(i)
+            }
+        }
+    }
+    .None
+}
+
+fn parse_u64_digits(s: str) -> u64 {
+    let acc = 0u64
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 48u8 && b <= 57u8 {
+            acc = acc * 10u64 + (b - 48u8).to_u64()
+        }
+    }
+    acc
+}
+
+fn env_get(env: Vec<Binding>, name: str) -> Option<Val> {
+    let n = env.len()
+    let i = n
+    while i > 0 {
+        i = i - 1
+        if env[i].name == name {
+            return .Some(env[i].val.clone())
+        }
+    }
+    .None
+}
+
+fn env_set_existing(mut env: Vec<Binding>, name: str, move new_val: Val) -> Option<Val> {
+    let i = env.len()
+    while i > 0 {
+        i = i - 1
+        if env[i].name == name {
+            let old = env[i].val.clone()
+            env[i].val = move new_val
+            return .Some(old)
+        }
+    }
+    .None
+}
+
+fn snapshot_boxes(env: Vec<Binding>) -> Vec<BoxSnapshot> {
+    let snaps: Vec<BoxSnapshot> = Vec.new()
+    for b in env {
+        snaps.push(BoxSnapshot {
+            name: b.name.clone(),
+            ty: val_type(b.val),
+            value: val_display(b.val),
+        })
+    }
+    snaps
+}
+
+fn interpolate_str(raw: str, env: Vec<Binding>) -> str {
+    let out = std.bytes.Bytes.new()
+    let len = raw.len()
+    let i = 0u64
+    while i < len {
+        let b = raw.byte(i)
+        if b == 36u8 && i + 1 < len {
+            let nxt = raw.byte(i + 1)
+            if nxt == 36u8 {
+                out.push_byte(36u8)
+                i = i + 2
+                continue
+            }
+            if nxt == 123u8 {
+                let start = i + 2
+                let j = start
+                while j < len && raw.byte(j) != 125u8 {
+                    j = j + 1
+                }
+                if j < len {
+                    let key = raw[start..j].trim()
+                    if env_get(env, key) is .Some(v) {
+                        let s = val_plain(v)
+                        for k in 0..s.len() { out.push_byte(s.byte(k)) }
+                    } else {
+                        for k in i..j + 1 { out.push_byte(raw.byte(k)) }
+                    }
+                    i = j + 1
+                    continue
+                }
+            } else if is_alpha(nxt) {
+                let start = i + 1
+                let j = start
+                while j < len && is_ident_char(raw.byte(j)) {
+                    j = j + 1
+                }
+                let key = raw[start..j].clone()
+                if env_get(env, key) is .Some(v) {
+                    let s = val_plain(v)
+                    for k in 0..s.len() { out.push_byte(s.byte(k)) }
+                } else {
+                    for k in i..j { out.push_byte(raw.byte(k)) }
+                }
+                i = j
+                continue
+            }
+        }
+        out.push_byte(b)
+        i = i + 1
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => raw.clone() }
+}
+
+fn tok_is(ctx: EvalCtx, pos: u64, kind: str, text: str) -> bool {
+    pos < ctx.toks.len() && ctx.toks[pos].kind == kind && ctx.toks[pos].text == text
+}
+
+fn step_guard(mut ctx: EvalCtx) -> bool {
+    if !ctx.error.is_empty() {
+        return false
+    }
+    ctx.steps = ctx.steps + 1
+    if ctx.steps > 2000u64 {
+        ctx.error = "Stopped after 2000 steps (check for infinite recursion)."
+        return false
+    }
+    true
+}
+
+fn find_fn(ctx: EvalCtx, name: str) -> Option<u64> {
+    for i in 0..ctx.funcs.len() {
+        if ctx.funcs[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn call_user_fn(mut ctx: EvalCtx, fn_idx: u64, args: Vec<Val>) -> Val {
+    if !step_guard(mut ctx) { return Val.Unit }
+    let fname = ctx.funcs[fn_idx].name.clone()
+    let param_count = ctx.funcs[fn_idx].params.len()
+    if args.len() != param_count {
+        ctx.error = "Function `$fname` expects $param_count input(s), got ${args.len()}."
+        return Val.Unit
+    }
+    let arg_str = ""
+    for i in 0..args.len() {
+        if i > 0 { arg_str.push(", ") }
+        arg_str.push(val_display(args[i]))
+    }
+    ctx.trace.push("→ Call `$fname($arg_str)`")
+
+    let local_env: Vec<Binding> = Vec.new()
+    for i in 0..param_count {
+        let pname = ctx.funcs[fn_idx].params[i].clone()
+        local_env.push(Binding { name: move pname, val: args[i].clone() })
+    }
+    let bstart = ctx.funcs[fn_idx].body_start
+    let bend = ctx.funcs[fn_idx].body_end
+    let res = eval_block(mut ctx, bstart, bend, mut local_env)
+    ctx.last_boxes = snapshot_boxes(local_env)
+    if ctx.error.is_empty() {
+        ctx.trace.push("← `$fname` returned ${val_display(res)} (${val_type(res)})")
+    }
+    res
+}
+
+fn eval_primary(mut ctx: EvalCtx, mut pos: u64, end: u64, mut env: Vec<Binding>) -> Val {
+    if !step_guard(mut ctx) || pos >= end {
+        return Val.Unit
+    }
+    let t = ctx.toks[pos]
+
+    // if / else expression
+    if t.kind == "id" && t.text == "if" {
+        pos = pos + 1
+        let cond = eval_expr(mut ctx, mut pos, end, mut env)
+        if !ctx.error.is_empty() { return Val.Unit }
+        let cond_bool = match cond {
+            Val.Bool { v } => v,
+            _ => {
+                ctx.error = "`if` condition must be a `bool` (`true` or `false`), got `${val_type(cond)}`."
+                return Val.Unit
+            }
+        }
+        if !tok_is(ctx, pos, "sym", "{") {
+            ctx.error = "Expected `{` after `if` condition."
+            return Val.Unit
+        }
+        let close_then = match find_matching_brace(ctx.toks, pos) {
+            .Some(c) => c,
+            .None => {
+                ctx.error = "Unclosed `{` in `if` block."
+                return Val.Unit
+            }
+        }
+        let then_start = pos + 1
+        pos = close_then + 1
+        if cond_bool {
+            ctx.trace.push("🔀 `if` condition was true — taking the `if` branch")
+            let res = eval_block(mut ctx, then_start, close_then, mut env)
+            // skip any trailing else / else if chain
+            while tok_is(ctx, pos, "id", "else") {
+                pos = pos + 1
+                if tok_is(ctx, pos, "id", "if") {
+                    while pos < end && !tok_is(ctx, pos, "sym", "{") { pos = pos + 1 }
+                }
+                if tok_is(ctx, pos, "sym", "{") {
+                    if find_matching_brace(ctx.toks, pos) is .Some(ec) {
+                        pos = ec + 1
+                    } else {
+                        break
+                    }
+                }
+            }
+            return res
+        } else {
+            ctx.trace.push("🔀 `if` condition was false — checking `else`")
+            if tok_is(ctx, pos, "id", "else") {
+                pos = pos + 1
+                if tok_is(ctx, pos, "id", "if") {
+                    return eval_primary(mut ctx, mut pos, end, mut env)
+                }
+                if !tok_is(ctx, pos, "sym", "{") {
+                    ctx.error = "Expected `{` after `else`."
+                    return Val.Unit
+                }
+                let close_else = match find_matching_brace(ctx.toks, pos) {
+                    .Some(c) => c,
+                    .None => {
+                        ctx.error = "Unclosed `{` in `else` block."
+                        return Val.Unit
+                    }
+                }
+                let else_start = pos + 1
+                pos = close_else + 1
+                return eval_block(mut ctx, else_start, close_else, mut env)
+            }
+            return Val.Unit
+        }
+    }
+
+    // Parenthesized expression
+    if t.kind == "sym" && t.text == "(" {
+        pos = pos + 1
+        let inner = eval_expr(mut ctx, mut pos, end, mut env)
+        if tok_is(ctx, pos, "sym", ")") {
+            pos = pos + 1
+        } else if ctx.error.is_empty() {
+            ctx.error = "Missing closing `)` on line ${t.line}."
+        }
+        return inner
+    }
+
+    // String literal
+    if t.kind == "str" {
+        let raw = t.text.clone()
+        pos = pos + 1
+        let rendered = interpolate_str(raw, env)
+        return Val.Str { v: move rendered }
+    }
+
+    // Numbers
+    if t.kind == "u64" {
+        let n = parse_u64_digits(t.text)
+        pos = pos + 1
+        return Val.U64 { v: n }
+    }
+    if t.kind == "i64" {
+        let n = parse_u64_digits(t.text).to_i64()
+        pos = pos + 1
+        return Val.I64 { v: n }
+    }
+
+    // Booleans / Identifiers / Function calls
+    if t.kind == "id" {
+        let name = t.text.clone()
+        pos = pos + 1
+        if name == "true" { return Val.Bool { v: true } }
+        if name == "false" { return Val.Bool { v: false } }
+
+        // Handle dotted paths like std.num.max(...) or std.sys.Stdio.println(...)
+        let full = name.clone()
+        while tok_is(ctx, pos, "sym", ".") && pos + 1 < end && ctx.toks[pos + 1].kind == "id" {
+            let member = ctx.toks[pos + 1].text.clone()
+            if member == "len" {
+                break
+            }
+            full.push(".")
+            full.push(member)
+            pos = pos + 2
+        }
+
+        // Function call
+        if tok_is(ctx, pos, "sym", "(") {
+            pos = pos + 1
+            let args: Vec<Val> = Vec.new()
+            while pos < end && !tok_is(ctx, pos, "sym", ")") {
+                let arg = eval_expr(mut ctx, mut pos, end, mut env)
+                if !ctx.error.is_empty() { return Val.Unit }
+                args.push(move arg)
+                if tok_is(ctx, pos, "sym", ",") {
+                    pos = pos + 1
+                } else {
+                    break
+                }
+            }
+            if tok_is(ctx, pos, "sym", ")") {
+                pos = pos + 1
+            } else if ctx.error.is_empty() {
+                ctx.error = "Missing closing `)` in call to `$full`."
+                return Val.Unit
+            }
+
+            if full == "print" || full == "println" || full == "std.sys.Stdio.println" {
+                if args.len() >= 1 {
+                    let s = val_plain(args[0])
+                    ctx.stdout.push(s.clone())
+                    ctx.trace.push("🖨️ Printed: \"$s\"")
+                }
+                return Val.Unit
+            }
+            if full == "std.num.max" && args.len() == 2 {
+                match (args[0], args[1]) {
+                    (Val.U64 { v: a }, Val.U64 { v: b }) => return Val.U64 { v: if a > b { a } else { b } },
+                    (Val.I64 { v: a }, Val.I64 { v: b }) => return Val.I64 { v: if a > b { a } else { b } },
+                    _ => {}
+                }
+            }
+            if full == "std.num.min" && args.len() == 2 {
+                match (args[0], args[1]) {
+                    (Val.U64 { v: a }, Val.U64 { v: b }) => return Val.U64 { v: if a < b { a } else { b } },
+                    (Val.I64 { v: a }, Val.I64 { v: b }) => return Val.I64 { v: if a < b { a } else { b } },
+                    _ => {}
+                }
+            }
+            if find_fn(ctx, full) is .Some(fidx) {
+                return call_user_fn(mut ctx, fidx, args)
+            }
+            ctx.error = "Unknown function `$full` on line ${t.line}."
+            return Val.Unit
+        }
+
+        // Variable lookup
+        if env_get(env, full) is .Some(v) {
+            return v
+        }
+        ctx.error = "Unknown box/variable `$full` on line ${t.line}. Did you create it with `let $full = ...`?"
+        return Val.Unit
+    }
+
+    ctx.error = "Unexpected token `${t.text}` on line ${t.line}."
+    pos = pos + 1
+    Val.Unit
+}
+
+fn eval_postfix(mut ctx: EvalCtx, mut pos: u64, end: u64, mut env: Vec<Binding>) -> Val {
+    let val = eval_primary(mut ctx, mut pos, end, mut env)
+    while ctx.error.is_empty() && tok_is(ctx, pos, "sym", ".") && pos + 1 < end {
+        let method = ctx.toks[pos + 1].text.clone()
+        if method == "len" && tok_is(ctx, pos + 2, "sym", "(") && tok_is(ctx, pos + 3, "sym", ")") {
+            pos = pos + 4
+            match val {
+                Val.Str { v: s } => {
+                    val = Val.U64 { v: s.len() }
+                }
+                _ => {
+                    ctx.error = "`.len()` expects a `str`, got `${val_type(val)}`."
+                    return Val.Unit
+                }
+            }
+        } else {
+            break
+        }
+    }
+    val
+}
+
+fn eval_unary(mut ctx: EvalCtx, mut pos: u64, end: u64, mut env: Vec<Binding>) -> Val {
+    if tok_is(ctx, pos, "sym", "!") {
+        pos = pos + 1
+        let v = eval_unary(mut ctx, mut pos, end, mut env)
+        match v {
+            Val.Bool { v: b } => return Val.Bool { v: !b },
+            _ => {
+                ctx.error = "`!` requires a `bool`, got `${val_type(v)}`."
+                return Val.Unit
+            }
+        }
+    }
+    if tok_is(ctx, pos, "sym", "-") {
+        pos = pos + 1
+        let v = eval_unary(mut ctx, mut pos, end, mut env)
+        match v {
+            Val.I64 { v: n } => return Val.I64 { v: 0i64 - n },
+            Val.U64 { v: n } => return Val.I64 { v: 0i64 - n.to_i64() },
+            _ => {
+                ctx.error = "Unary `-` requires a number, got `${val_type(v)}`."
+                return Val.Unit
+            }
+        }
+    }
+    eval_postfix(mut ctx, mut pos, end, mut env)
+}
+
+fn eval_mul(mut ctx: EvalCtx, mut pos: u64, end: u64, mut env: Vec<Binding>) -> Val {
+    let left = eval_unary(mut ctx, mut pos, end, mut env)
+    while ctx.error.is_empty() && pos < end && ctx.toks[pos].kind == "sym" {
+        let op = ctx.toks[pos].text.clone()
+        if op != "*" && op != "/" && op != "%" { break }
+        pos = pos + 1
+        let right = eval_unary(mut ctx, mut pos, end, mut env)
+        if !ctx.error.is_empty() { return Val.Unit }
+        match (left, right) {
+            (Val.U64 { v: a }, Val.U64 { v: b }) => {
+                if op == "*" {
+                    left = Val.U64 { v: a * b }
+                } else if b == 0u64 {
+                    ctx.error = "Trap `division_by_zero`: cannot divide by 0."
+                    return Val.Unit
+                } else if op == "/" {
+                    left = Val.U64 { v: a / b }
+                } else {
+                    left = Val.U64 { v: a % b }
+                }
+            }
+            (Val.I64 { v: a }, Val.I64 { v: b }) => {
+                if op == "*" {
+                    left = Val.I64 { v: a * b }
+                } else if b == 0i64 {
+                    ctx.error = "Trap `division_by_zero`: cannot divide by 0."
+                    return Val.Unit
+                } else if op == "/" {
+                    left = Val.I64 { v: a / b }
+                } else {
+                    left = Val.I64 { v: a % b }
+                }
+            }
+            _ => {
+                ctx.error = "Type mismatch: cannot apply `$op` to `${val_type(left)}` and `${val_type(right)}`."
+                return Val.Unit
+            }
+        }
+    }
+    left
+}
+
+fn eval_add(mut ctx: EvalCtx, mut pos: u64, end: u64, mut env: Vec<Binding>) -> Val {
+    let left = eval_mul(mut ctx, mut pos, end, mut env)
+    while ctx.error.is_empty() && pos < end && ctx.toks[pos].kind == "sym" {
+        let op = ctx.toks[pos].text.clone()
+        if op != "+" && op != "-" { break }
+        pos = pos + 1
+        let right = eval_mul(mut ctx, mut pos, end, mut env)
+        if !ctx.error.is_empty() { return Val.Unit }
+        match (left, right) {
+            (Val.U64 { v: a }, Val.U64 { v: b }) => {
+                if op == "+" {
+                    left = Val.U64 { v: a + b }
+                } else if a < b {
+                    ctx.error = "Trap `integer_overflow`: `u64` cannot go below 0 ($a - $b)."
+                    return Val.Unit
+                } else {
+                    left = Val.U64 { v: a - b }
+                }
+            }
+            (Val.I64 { v: a }, Val.I64 { v: b }) => {
+                left = Val.I64 { v: if op == "+" { a + b } else { a - b } }
+            }
+            _ => {
+                ctx.error = "Type mismatch: cannot apply `$op` to `${val_type(left)}` and `${val_type(right)}` (tip: in Blood use `\"$$a$$b\"` to join strings, not `+`)."
+                return Val.Unit
+            }
+        }
+    }
+    left
+}
+
+fn eval_cmp(mut ctx: EvalCtx, mut pos: u64, end: u64, mut env: Vec<Binding>) -> Val {
+    let left = eval_add(mut ctx, mut pos, end, mut env)
+    while ctx.error.is_empty() && pos < end && ctx.toks[pos].kind == "sym" {
+        let op = ctx.toks[pos].text.clone()
+        if op != "==" && op != "!=" && op != "<" && op != "<=" && op != ">" && op != ">=" { break }
+        pos = pos + 1
+        let right = eval_add(mut ctx, mut pos, end, mut env)
+        if !ctx.error.is_empty() { return Val.Unit }
+        if op == "==" {
+            left = Val.Bool { v: left == right }
+        } else if op == "!=" {
+            left = Val.Bool { v: left != right }
+        } else {
+            match (left, right) {
+                (Val.U64 { v: a }, Val.U64 { v: b }) => {
+                    let res = if op == "<" { a < b } else if op == "<=" { a <= b } else if op == ">" { a > b } else { a >= b }
+                    left = Val.Bool { v: res }
+                }
+                (Val.I64 { v: a }, Val.I64 { v: b }) => {
+                    let res = if op == "<" { a < b } else if op == "<=" { a <= b } else if op == ">" { a > b } else { a >= b }
+                    left = Val.Bool { v: res }
+                }
+                _ => {
+                    ctx.error = "Cannot compare `${val_type(left)}` and `${val_type(right)}` with `$op`."
+                    return Val.Unit
+                }
+            }
+        }
+    }
+    left
+}
+
+fn eval_and(mut ctx: EvalCtx, mut pos: u64, end: u64, mut env: Vec<Binding>) -> Val {
+    let left = eval_cmp(mut ctx, mut pos, end, mut env)
+    while ctx.error.is_empty() && tok_is(ctx, pos, "sym", "&&") {
+        pos = pos + 1
+        let right = eval_cmp(mut ctx, mut pos, end, mut env)
+        match (left, right) {
+            (Val.Bool { v: a }, Val.Bool { v: b }) => left = Val.Bool { v: a && b },
+            _ => {
+                ctx.error = "`&&` requires `bool` values."
+                return Val.Unit
+            }
+        }
+    }
+    left
+}
+
+fn eval_expr(mut ctx: EvalCtx, mut pos: u64, end: u64, mut env: Vec<Binding>) -> Val {
+    let left = eval_and(mut ctx, mut pos, end, mut env)
+    while ctx.error.is_empty() && tok_is(ctx, pos, "sym", "||") {
+        pos = pos + 1
+        let right = eval_and(mut ctx, mut pos, end, mut env)
+        match (left, right) {
+            (Val.Bool { v: a }, Val.Bool { v: b }) => left = Val.Bool { v: a || b },
+            _ => {
+                ctx.error = "`||` requires `bool` values."
+                return Val.Unit
+            }
+        }
+    }
+    left
+}
+
+fn eval_block(mut ctx: EvalCtx, start: u64, end: u64, mut env: Vec<Binding>) -> Val {
+    let pos = start
+    let last = Val.Unit
+    while ctx.error.is_empty() && pos < end {
+        if !step_guard(mut ctx) { return Val.Unit }
+        // `let name (: Type)? = expr`
+        if tok_is(ctx, pos, "id", "let") {
+            pos = pos + 1
+            if pos >= end || ctx.toks[pos].kind != "id" {
+                ctx.error = "Expected a variable name after `let`."
+                return Val.Unit
+            }
+            let vname = ctx.toks[pos].text.clone()
+            if vname == "mut" {
+                ctx.error = "Blood `let` boxes are mutable by default — remove `mut` and write `let name = ...`."
+                return Val.Unit
+            }
+            pos = pos + 1
+            let expected_ty = ""
+            if tok_is(ctx, pos, "sym", ":") {
+                pos = pos + 1
+                if pos < end {
+                    expected_ty = ctx.toks[pos].text.clone()
+                    pos = pos + 1
+                }
+            }
+            if !tok_is(ctx, pos, "sym", "=") {
+                ctx.error = "Expected `=` after `let $vname`."
+                return Val.Unit
+            }
+            pos = pos + 1
+            let v = eval_expr(mut ctx, mut pos, end, mut env)
+            if !ctx.error.is_empty() { return Val.Unit }
+            if !expected_ty.is_empty() && expected_ty != val_type(v) {
+                ctx.error = "Type mismatch on `$vname`: box expects `$expected_ty`, but got `${val_type(v)}` (${val_display(v)})."
+                return Val.Unit
+            }
+            ctx.trace.push("📦 Created box `$vname` = ${val_display(v)} (${val_type(v)})")
+            env.push(Binding { name: move vname, val: move v })
+            last = Val.Unit
+            continue
+        }
+
+        // `assert expr`
+        if tok_is(ctx, pos, "id", "assert") {
+            let line = ctx.toks[pos].line
+            pos = pos + 1
+            let v = eval_expr(mut ctx, mut pos, end, mut env)
+            if !ctx.error.is_empty() { return Val.Unit }
+            match v {
+                Val.Bool { v: true } => {
+                    ctx.trace.push("✅ assert on line $line passed")
+                }
+                Val.Bool { v: false } => {
+                    ctx.error = "Assertion failed on line $line (evaluated to `false`)."
+                    return Val.Unit
+                }
+                _ => {
+                    ctx.error = "`assert` expects `true` or `false`, got `${val_type(v)}`."
+                    return Val.Unit
+                }
+            }
+            last = Val.Unit
+            continue
+        }
+
+        // `return expr`
+        if tok_is(ctx, pos, "id", "return") {
+            pos = pos + 1
+            return eval_expr(mut ctx, mut pos, end, mut env)
+        }
+
+        // Assignment `name = expr`
+        if ctx.toks[pos].kind == "id" && pos + 1 < end && tok_is(ctx, pos + 1, "sym", "=") {
+            let vname = ctx.toks[pos].text.clone()
+            pos = pos + 2
+            let v = eval_expr(mut ctx, mut pos, end, mut env)
+            if !ctx.error.is_empty() { return Val.Unit }
+            let disp_new = val_display(v)
+            let old_opt = env_set_existing(mut env, vname, move v)
+            match old_opt {
+                .Some(old_v) => {
+                    ctx.trace.push("✏️ Updated box `$vname`: ${val_display(old_v)} → $disp_new")
+                }
+                .None => {
+                    ctx.error = "Cannot update `$vname` before creating it with `let $vname = ...`."
+                    return Val.Unit
+                }
+            }
+            last = Val.Unit
+            continue
+        }
+
+        // General expression (tail expression becomes return value!)
+        last = eval_expr(mut ctx, mut pos, end, mut env)
+    }
+    last
+}
+
+fn parse_program(toks: Vec<Tok>, mut funcs: Vec<FnDef>, mut tests: Vec<TestDef>) -> str {
+    let i = 0u64
+    let n = toks.len()
+    while i < n {
+        if toks[i].kind == "id" && toks[i].text == "namespace" {
+            i = i + 1
+            if i < n && toks[i].kind == "id" {
+                i = i + 1
+                while i + 1 < n && toks[i].kind == "sym" && toks[i].text == "." && toks[i + 1].kind == "id" {
+                    i = i + 2
+                }
+            }
+            continue
+        }
+        if toks[i].kind == "id" && (toks[i].text == "pub" || toks[i].text == "priv") {
+            i = i + 1
+            continue
+        }
+        if toks[i].kind == "id" && toks[i].text == "fn" {
+            i = i + 1
+            if i >= n || toks[i].kind != "id" {
+                return "Expected a function name after `fn`."
+            }
+            let fname = toks[i].text.clone()
+            i = i + 1
+            if i >= n || !(toks[i].kind == "sym" && toks[i].text == "(") {
+                return "Expected `(` after `fn $fname`."
+            }
+            i = i + 1
+            let params: Vec<str> = Vec.new()
+            while i < n && !(toks[i].kind == "sym" && toks[i].text == ")") {
+                if toks[i].kind == "id" && (toks[i].text == "mut" || toks[i].text == "move") {
+                    i = i + 1
+                }
+                if i < n && toks[i].kind == "id" {
+                    params.push(toks[i].text.clone())
+                    i = i + 1
+                }
+                if i < n && toks[i].kind == "sym" && toks[i].text == ":" {
+                    i = i + 1
+                    while i < n && !(toks[i].kind == "sym" && (toks[i].text == "," || toks[i].text == ")")) {
+                        i = i + 1
+                    }
+                }
+                if i < n && toks[i].kind == "sym" && toks[i].text == "," {
+                    i = i + 1
+                }
+            }
+            if i < n && toks[i].kind == "sym" && toks[i].text == ")" {
+                i = i + 1
+            } else {
+                return "Missing closing `)` in `fn $fname`."
+            }
+            while i < n && !(toks[i].kind == "sym" && toks[i].text == "{") {
+                i = i + 1
+            }
+            if i >= n {
+                return "Missing `{` body for `fn $fname`."
+            }
+            let close = match find_matching_brace(toks, i) {
+                .Some(c) => c,
+                .None => return "Unclosed `{` in `fn $fname`.",
+            }
+            funcs.push(FnDef {
+                name: move fname,
+                params: move params,
+                body_start: i + 1,
+                body_end: close,
+            })
+            i = close + 1
+            continue
+        }
+        if toks[i].kind == "id" && toks[i].text == "test" {
+            i = i + 1
+            let tname = if i < n && toks[i].kind == "str" {
+                let s = toks[i].text.clone()
+                i = i + 1
+                s
+            } else {
+                "unnamed"
+            }
+            if i >= n || !(toks[i].kind == "sym" && toks[i].text == "{") {
+                return "Expected `{` for `test \"$tname\"`."
+            }
+            let close = match find_matching_brace(toks, i) {
+                .Some(c) => c,
+                .None => return "Unclosed `{` in `test \"$tname\"`.",
+            }
+            tests.push(TestDef {
+                name: move tname,
+                body_start: i + 1,
+                body_end: close,
+            })
+            i = close + 1
+            continue
+        }
+        i = i + 1
+    }
+    ""
+}
+
+pub fn eval_blood_code(req: RunRequest) -> RunResponse {
+    let toks = tokenize(req.code)
+    let funcs: Vec<FnDef> = Vec.new()
+    let tests: Vec<TestDef> = Vec.new()
+    let parse_err = parse_program(toks, mut funcs, mut tests)
+    if !parse_err.is_empty() {
+        let empty_s: Vec<str> = Vec.new()
+        let empty_b: Vec<BoxSnapshot> = Vec.new()
+        let empty_t: Vec<str> = Vec.new()
+        let empty_tr: Vec<TestRun> = Vec.new()
+        return RunResponse {
+            ok: false,
+            result_value: "",
+            result_type: "",
+            ran_label: "",
+            stdout: move empty_s,
+            boxes: move empty_b,
+            trace: move empty_t,
+            tests: move empty_tr,
+            error: move parse_err,
+        }
+    }
+
+    let ctx = EvalCtx {
+        toks: move toks,
+        funcs: move funcs,
+        stdout: Vec.new(),
+        trace: Vec.new(),
+        last_boxes: Vec.new(),
+        error: "",
+        steps: 0u64,
+    }
+
+    let result_val = Val.Unit
+    let ran_label = ""
+
+    if !req.call_expr.trim().is_empty() {
+        ran_label = req.call_expr.trim()
+        let call_toks = tokenize(ran_label)
+        let start_idx = ctx.toks.len()
+        for ct in move call_toks {
+            ctx.toks.push(move ct)
+        }
+        let end_idx = ctx.toks.len()
+        let empty_env: Vec<Binding> = Vec.new()
+        let p = start_idx
+        result_val = eval_expr(mut ctx, mut p, end_idx, mut empty_env)
+    } else if ctx.funcs.len() > 0 {
+        // Pick main, welcome, setup, or the last 0-arg function automatically
+        let picked: Option<u64> = .None
+        for i in 0..ctx.funcs.len() {
+            if ctx.funcs[i].params.len() == 0 {
+                picked = .Some(i)
+            }
+        }
+        if picked is .Some(fidx) {
+            ran_label = "${ctx.funcs[fidx].name}()"
+            let no_args: Vec<Val> = Vec.new()
+            result_val = call_user_fn(mut ctx, fidx, no_args)
+        } else {
+            ran_label = "(functions loaded — enter a call below or run tests)"
+        }
+    }
+
+    // Run every inline `test "..."` block!
+    let test_runs: Vec<TestRun> = Vec.new()
+    if ctx.error.is_empty() {
+        for td in tests {
+            let t_env: Vec<Binding> = Vec.new()
+            let before_err = ctx.error.clone()
+            let _ = eval_block(mut ctx, td.body_start, td.body_end, mut t_env)
+            if ctx.error.is_empty() {
+                test_runs.push(TestRun {
+                    name: td.name.clone(),
+                    passed: true,
+                    detail: "All assertions passed!",
+                })
+            } else {
+                let msg = ctx.error.clone()
+                ctx.error = before_err
+                test_runs.push(TestRun {
+                    name: td.name.clone(),
+                    passed: false,
+                    detail: move msg,
+                })
+            }
+        }
+    }
+
+    let all_tests_ok = true
+    for tr in test_runs {
+        if !tr.passed { all_tests_ok = false }
+    }
+
+    RunResponse {
+        ok: ctx.error.is_empty() && all_tests_ok,
+        result_value: val_display(result_val),
+        result_type: val_type(result_val),
+        ran_label: move ran_label,
+        stdout: move ctx.stdout,
+        boxes: move ctx.last_boxes,
+        trace: move ctx.trace,
+        tests: move test_runs,
+        error: move ctx.error,
+    }
+}

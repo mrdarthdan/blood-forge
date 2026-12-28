@@ -1,0 +1,128 @@
+namespace blood_forge
+
+test "rpg level progression and badges" {
+    assert level_for_xp(0u64) == 1u64
+    assert level_for_xp(200u64) == 2u64
+    assert level_for_xp(500u64) == 3u64
+    assert rank_name(1u64) == "Novice Scribe"
+    assert rank_name(5u64) == "Systems Auditor"
+    assert rank_name(6u64) == "Blood Archmage"
+
+    let award = compute_quest_xp(100u64, 3u64, AttemptFlags { first_try: true, used_hint: false })
+    assert award.combo_bonus == 55u64
+    assert award.total_xp == 155u64
+
+    let done: Vec<str> = Vec.new()
+    done.push("c1-q1")
+    done.push("c1-boss")
+    let profile = compute_profile(ProfileRequest {
+        xp: 260u64,
+        streak: 2u64,
+        completed_ids: move done,
+        boss_count: 1u64,
+        audit_count: 0u64,
+        mcp_count: 0u64,
+    })
+    assert profile.level == 2u64
+    assert profile.completed_count == 2u64
+    assert profile.total_quests == 24u64
+    assert profile.badges[0].unlocked
+    assert !profile.badges[1].unlocked
+    assert profile.badges[2].unlocked
+    assert !profile.badges[6].unlocked
+}
+
+test "blood mini-interpreter executes boxes, functions, calls, and tests" {
+    let prog = "namespace demo\npub fn add_bonus(base: u64) -> u64 { base + 25u64 }\npub fn final_score(points: u64) -> u64 {\n    let boosted = add_bonus(points)\n    boosted * 2u64\n}\ntest \"score\" {\n    assert final_score(10u64) == 70u64\n}"
+    let res = eval_blood_code(RunRequest { code: prog, call_expr: "final_score(10u64)" })
+    assert res.ok
+    assert res.result_value == "70u64"
+    assert res.boxes.len() >= 2u64
+    assert res.tests.len() == 1u64
+    assert res.tests[0].passed
+
+    let e1: Vec<u64> = Vec.new()
+    let r0 = grade_quest(GradeRequest {
+        quest_id: "c0-q5",
+        code: "pub fn triple(n: u64) -> u64 {\n    n * 3u64\n}",
+        selected_lines: move e1,
+        choice: "",
+        streak: 0u64,
+        first_try: true,
+        used_hint: false,
+    })
+    assert r0.passed
+}
+
+test "blood static linter catches common mistakes" {
+    let bad = "let mut x = 1\nlet n = xs.len\nlet y = std::vec::new()\n"
+    let diags = lint_blood_code(bad)
+    assert diags.len() >= 3u64
+
+    let good = "pub fn count_chars(s: str) -> u64 {\n    let total = s.len()\n    total\n}\n"
+    let ok_diags = lint_blood_code(good)
+    assert ok_diags.len() == 0u64
+}
+
+test "mcp json auditor validates real json and flags secrets" {
+    let valid = "{\"mcpServers\":{\"vpages\":{\"url\":\"https://vpages.site/mcp\"}}}"
+    let d1 = audit_mcp_json(valid)
+    assert d1.len() == 0u64
+
+    let leaky = "{\"mcpServers\":{\"bad\":{\"url\":\"https://api.example.com/mcp\",\"token\":\"sk-live-12345\"}}}"
+    let d2 = audit_mcp_json(leaky)
+    assert d2.len() >= 1u64
+
+    let sse = "{\"mcpServers\":{\"old\":{\"url\":\"https://example.com/sse\"}}}"
+    let d3 = audit_mcp_json(sse)
+    assert d3.len() >= 1u64
+}
+
+test "plugin json auditor catches unknown fields and bad names" {
+    let valid = "{\"name\":\"vpages\",\"displayName\":\"vPages\",\"description\":\"Publish web apps to vPages via MCP.\"}"
+    assert audit_plugin_json(valid).len() == 0u64
+
+    let bad = "{\"name\":\"My Plugin\",\"description\":\"Short\",\"mcpServers\":{}}"
+    assert audit_plugin_json(bad).len() >= 2u64
+}
+
+test "quest grading across chapters" {
+    let empty: Vec<u64> = Vec.new()
+    let r1 = grade_quest(GradeRequest {
+        quest_id: "c1-q1",
+        code: "pub fn count_chars(s: str) -> u64 {\n    let n = s.len()\n    n\n}",
+        selected_lines: move empty,
+        choice: "",
+        streak: 1u64,
+        first_try: true,
+        used_hint: false,
+    })
+    assert r1.passed
+    assert r1.xp_awarded == 95u64
+
+    let audit_lines: Vec<u64> = Vec.new()
+    audit_lines.push(5u64)
+    audit_lines.push(7u64)
+    let r2 = grade_quest(GradeRequest {
+        quest_id: "c3-q1",
+        code: "",
+        selected_lines: move audit_lines,
+        choice: "",
+        streak: 0u64,
+        first_try: true,
+        used_hint: false,
+    })
+    assert r2.passed
+
+    let empty2: Vec<u64> = Vec.new()
+    let r3 = grade_quest(GradeRequest {
+        quest_id: "c4-q2",
+        code: "{\"mcpServers\":{\"vpages\":{\"url\":\"https://vpages.site/mcp\"}}}",
+        selected_lines: move empty2,
+        choice: "",
+        streak: 2u64,
+        first_try: true,
+        used_hint: false,
+    })
+    assert r3.passed
+}
